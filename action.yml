@@ -1,0 +1,235 @@
+name: "refute"
+description: "Find counterexamples in changed Rust functions using diff-scoped property testing"
+branding:
+  icon: "shield"
+  color: "orange"
+
+inputs:
+  repo:
+    description: "Path to the Rust repository root"
+    required: false
+    default: "."
+  base-ref:
+    description: "Base git ref to diff from (defaults to origin/<PR base> on pull_request, or HEAD~1)"
+    required: false
+    default: ""
+  head-ref:
+    description: "Head git ref to diff to"
+    required: false
+    default: "HEAD"
+  timeout:
+    description: "Per-function test execution timeout in seconds (excludes compilation)"
+    required: false
+    default: "60"
+  build-timeout:
+    description: "Harness compilation timeout in seconds"
+    required: false
+    default: "180"
+  cases:
+    description: "Number of proptest cases per function"
+    required: false
+    default: "256"
+  offline:
+    description: "Skip LLM calls and use the deterministic panic-hunting template generator"
+    required: false
+    default: "false"
+  llm-url:
+    description: "OpenAI-compatible chat completions API URL"
+    required: false
+    default: ""
+  llm-model:
+    description: "Model name for LLM harness generation"
+    required: false
+    default: ""
+  llm-api-key:
+    description: "API key for LLM harness generation"
+    required: false
+    default: ""
+  fail-on-counterexample:
+    description: "Fail the workflow step when one or more counterexamples are found"
+    required: false
+    default: "true"
+  fail-on-error:
+    description: "Fail the workflow step when any function ends in error or timed_out"
+    required: false
+    default: "false"
+  post-comment:
+    description: "Post or update a sticky PR comment with results on pull_request events"
+    required: false
+    default: "true"
+  github-token:
+    description: "GitHub token used to post PR comments"
+    required: false
+    default: "${{ github.token }}"
+
+outputs:
+  report-json:
+    description: "Path to the generated JSON report"
+    value: ${{ steps.run-refute.outputs.report-json }}
+  comment-markdown:
+    description: "Path to the generated PR comment Markdown"
+    value: ${{ steps.run-refute.outputs.comment-markdown }}
+  counterexamples-found:
+    description: "Number of counterexamples found"
+    value: ${{ steps.run-refute.outputs.counterexamples-found }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Compute cache key for refute CLI
+      id: cli-key
+      shell: bash
+      run: |
+        if command -v sha256sum >/dev/null 2>&1; then
+          LOCK_HASH=$(sha256sum "${{ github.action_path }}/Cargo.lock" | awk '{print $1}')
+        else
+          LOCK_HASH=$(shasum -a 256 "${{ github.action_path }}/Cargo.lock" | awk '{print $1}')
+        fi
+        echo "hash=$LOCK_HASH" >> "$GITHUB_OUTPUT"
+
+    - name: Cache compiled refute binary
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/refute-cli-target/release/refute
+        key: ${{ runner.os }}-refute-bin-${{ steps.cli-key.outputs.hash }}
+
+    - name: Cache proptest verification artifacts
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/refute-target-cache
+        key: ${{ runner.os }}-refute-harness-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-refute-harness-
+
+    - name: Build refute CLI if not cached
+      shell: bash
+      run: |
+        BIN="${{ runner.temp }}/refute-cli-target/release/refute"
+        if [ ! -x "$BIN" ]; then
+          cargo build --release \
+            --manifest-path "${{ github.action_path }}/Cargo.toml" \
+            --target-dir "${{ runner.temp }}/refute-cli-target" \
+            --bin refute
+        fi
+
+    - name: Run refute
+      id: run-refute
+      shell: bash
+      env:
+        INPUT_BASE_REF: ${{ inputs.base-ref }}
+        INPUT_HEAD_REF: ${{ inputs.head-ref }}
+        INPUT_REPO: ${{ inputs.repo }}
+        INPUT_TIMEOUT: ${{ inputs.timeout }}
+        INPUT_BUILD_TIMEOUT: ${{ inputs.build-timeout }}
+        INPUT_CASES: ${{ inputs.cases }}
+        INPUT_OFFLINE: ${{ inputs.offline }}
+        INPUT_LLM_URL: ${{ inputs.llm-url }}
+        INPUT_LLM_MODEL: ${{ inputs.llm-model }}
+        INPUT_LLM_API_KEY: ${{ inputs.llm-api-key }}
+        INPUT_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
+        GH_BASE_REF: ${{ github.base_ref }}
+      run: |
+        BIN="${{ runner.temp }}/refute-cli-target/release/refute"
+        REPORT_JSON="${{ runner.temp }}/refute-report.json"
+        COMMENT_MD="${{ runner.temp }}/refute-comment.md"
+
+        BASE_REF="$INPUT_BASE_REF"
+        if [ -z "$BASE_REF" ]; then
+          if [ -n "$GH_BASE_REF" ]; then
+            BASE_REF="origin/$GH_BASE_REF"
+          else
+            BASE_REF="HEAD~1"
+          fi
+        fi
+
+        ARGS=(
+          --repo "$INPUT_REPO"
+          --base "$BASE_REF"
+          --head "$INPUT_HEAD_REF"
+          --format json
+          --markdown-out "$COMMENT_MD"
+          --timeout "$INPUT_TIMEOUT"
+          --build-timeout "$INPUT_BUILD_TIMEOUT"
+          --cases "$INPUT_CASES"
+          --target-dir "${{ runner.temp }}/refute-target-cache"
+        )
+
+        if [ "$INPUT_OFFLINE" = "true" ]; then
+          ARGS+=(--offline)
+        fi
+        if [ -n "$INPUT_LLM_URL" ]; then
+          ARGS+=(--llm-url "$INPUT_LLM_URL")
+        fi
+        if [ -n "$INPUT_LLM_MODEL" ]; then
+          ARGS+=(--llm-model "$INPUT_LLM_MODEL")
+        fi
+        if [ -n "$INPUT_LLM_API_KEY" ]; then
+          export REFUTE_API_KEY="$INPUT_LLM_API_KEY"
+        fi
+        if [ "$INPUT_FAIL_ON_ERROR" = "true" ]; then
+          ARGS+=(--fail-on-error)
+        fi
+
+        set +e
+        "$BIN" "${ARGS[@]}" > "$REPORT_JSON"
+        EXIT_CODE=$?
+        set -e
+
+        CE_COUNT=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("counterexamples_found", 0))' "$REPORT_JSON" 2>/dev/null || echo "0")
+        echo "report-json=$REPORT_JSON" >> "$GITHUB_OUTPUT"
+        echo "comment-markdown=$COMMENT_MD" >> "$GITHUB_OUTPUT"
+        echo "counterexamples-found=$CE_COUNT" >> "$GITHUB_OUTPUT"
+        echo "exit-code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+
+    - name: Post or update PR comment
+      if: inputs.post-comment == 'true' && github.event_name == 'pull_request' && always()
+      uses: actions/github-script@v7
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          const fs = require('fs');
+          const mdPath = '${{ steps.run-refute.outputs.comment-markdown }}';
+          if (!mdPath || !fs.existsSync(mdPath)) {
+            core.info('No markdown comment generated.');
+            return;
+          }
+          const body = fs.readFileSync(mdPath, 'utf8');
+          const marker = '<!-- refute-pr-comment -->';
+          const { owner, repo } = context.repo;
+          const issue_number = context.issue.number;
+
+          const comments = await github.paginate(github.rest.issues.listComments, {
+            owner,
+            repo,
+            issue_number,
+            per_page: 100,
+          });
+          const existing = comments.find((c) => c.body && c.body.includes(marker));
+          if (existing) {
+            await github.rest.issues.updateComment({
+              owner,
+              repo,
+              comment_id: existing.id,
+              body,
+            });
+          } else {
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number,
+              body,
+            });
+          }
+
+    - name: Enforce exit status
+      shell: bash
+      run: |
+        CODE="${{ steps.run-refute.outputs.exit-code }}"
+        CE="${{ steps.run-refute.outputs.counterexamples-found }}"
+        if [ "$CODE" -eq 2 ]; then
+          exit 2
+        fi
+        if [ "${{ inputs.fail-on-counterexample }}" != "true" ] && [ "$CODE" -eq 1 ] && [ "$CE" -gt 0 ] && [ "${{ inputs.fail-on-error }}" != "true" ]; then
+          exit 0
+        fi
+        exit "$CODE"

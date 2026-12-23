@@ -154,6 +154,7 @@ pub fn add_saturating(a: i32, b: i32) -> i32 {
 
     let bin = env!("CARGO_BIN_EXE_refute");
     let target_cache = repo.join("target-cache");
+    let md_out = repo.join("refute-comment.md");
     let output = Command::new(bin)
         .args([
             "--repo",
@@ -161,6 +162,8 @@ pub fn add_saturating(a: i32, b: i32) -> i32 {
             "--offline",
             "--format",
             "json",
+            "--markdown-out",
+            md_out.to_str().unwrap(),
             "--cases",
             "64",
             "--timeout",
@@ -172,6 +175,10 @@ pub fn add_saturating(a: i32, b: i32) -> i32 {
         ])
         .output()
         .expect("refute binary should execute");
+
+    let md_content = fs::read_to_string(&md_out).expect("markdown comment file should be written");
+    assert!(md_content.contains("<!-- refute-pr-comment -->"));
+    assert!(md_content.contains("counterexample(s) found"));
 
     assert_eq!(
         output.status.code(),

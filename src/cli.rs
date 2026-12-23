@@ -4,7 +4,7 @@ use crate::generator::{
     GeneratorConfig, HarnessPlan, generate_harness, generate_via_template, sanitize_test_name,
 };
 use crate::model::{FunctionResult, GeneratorKind, RefuteReport, VerificationStatus};
-use crate::report::{to_json_pretty, to_text_summary};
+use crate::report::{to_json_pretty, to_markdown_comment, to_text_summary};
 use crate::runner::{
     CrateInfo, RunConfig, discover_crate_for_file, run_proptest_harness, select_target_mode,
 };
@@ -19,6 +19,7 @@ use std::process::ExitCode;
 enum OutputFormat {
     Text,
     Json,
+    Markdown,
 }
 
 #[derive(Debug, Parser)]
@@ -47,6 +48,10 @@ struct Cli {
     /// Output format
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     format: OutputFormat,
+
+    /// Optional file path to also write a GitHub PR comment in Markdown
+    #[arg(long)]
+    markdown_out: Option<PathBuf>,
 
     /// Per-function test execution timeout in seconds (excludes compilation)
     #[arg(long, default_value_t = 60)]
@@ -259,9 +264,18 @@ fn run() -> Result<bool> {
     }
 
     let report = RefuteReport::from_results(cli.base, cli.head, results);
+    if let Some(md_path) = &cli.markdown_out {
+        if let Some(parent) = md_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(md_path, to_markdown_comment(&report))
+            .with_context(|| format!("failed to write markdown output `{}`", md_path.display()))?;
+    }
+
     match cli.format {
         OutputFormat::Json => println!("{}", to_json_pretty(&report)?),
         OutputFormat::Text => print!("{}", to_text_summary(&report)),
+        OutputFormat::Markdown => print!("{}", to_markdown_comment(&report)),
     }
 
     let should_fail =

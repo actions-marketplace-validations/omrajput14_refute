@@ -1,8 +1,74 @@
 use crate::model::{RefuteReport, VerificationStatus};
 use anyhow::Result;
 
+pub const PR_COMMENT_MARKER: &str = "<!-- refute-pr-comment -->";
+
 pub fn to_json_pretty(report: &RefuteReport) -> Result<String> {
     Ok(serde_json::to_string_pretty(report)?)
+}
+
+pub fn to_markdown_comment(report: &RefuteReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("{PR_COMMENT_MARKER}\n"));
+    if report.counterexamples_found > 0 {
+        out.push_str(&format!(
+            "## `refute`: {} counterexample(s) found\n\n",
+            report.counterexamples_found
+        ));
+    } else {
+        out.push_str("## `refute`: bounded checks summary\n\n");
+    }
+
+    if report.total_changed_functions == 0 {
+        out.push_str("No changed Rust functions detected in this diff.\n\n");
+        out.push_str(&format!("*{}*\n", report.disclaimer));
+        return out;
+    }
+
+    out.push_str("| Changed | Counterexamples | Passed (Bounded) | Timed Out | Skipped | Errors |\n");
+    out.push_str("| ---: | ---: | ---: | ---: | ---: | ---: |\n");
+    out.push_str(&format!(
+        "| {} | {} | {} | {} | {} | {} |\n\n",
+        report.total_changed_functions,
+        report.counterexamples_found,
+        report.passed_bounded,
+        report.timed_out,
+        report.skipped,
+        report.errors
+    ));
+
+    for item in &report.results {
+        let status_badge = match item.status {
+            VerificationStatus::CounterexampleFound => "COUNTEREXAMPLE",
+            VerificationStatus::PassedBounded => "PASS (bounded)",
+            VerificationStatus::TimedOut => "TIMEOUT",
+            VerificationStatus::Skipped => "SKIPPED",
+            VerificationStatus::Error => "ERROR",
+        };
+        out.push_str(&format!(
+            "### `[{status_badge}]` `{}` (`{}:{}-{}`, {} ms)\n\n",
+            item.function.qualified_path,
+            item.function.file_path,
+            item.function.start_line,
+            item.function.end_line,
+            item.duration_ms
+        ));
+
+        if let Some(ce) = &item.counterexample {
+            out.push_str(&format!("- **Failing input:** `{}`\n", ce.failing_input));
+            if let Some(panic_msg) = &ce.panic_message {
+                out.push_str(&format!("- **Panic:** `{panic_msg}`\n"));
+            }
+            out.push_str("\n<details>\n<summary>Copy-pasteable regression test</summary>\n\n```rust\n");
+            out.push_str(&ce.reproduction_test);
+            out.push_str("\n```\n\n</details>\n\n");
+        } else if let Some(msg) = &item.message {
+            out.push_str(&format!("- **Detail:** {msg}\n\n"));
+        }
+    }
+
+    out.push_str(&format!("---\n*{}*\n", report.disclaimer));
+    out
 }
 
 pub fn to_text_summary(report: &RefuteReport) -> String {
@@ -120,5 +186,20 @@ mod tests {
         assert!(text.contains("[COUNTEREXAMPLE] demo::divide"));
         assert!(text.contains("failing input: a = 0, b = 0"));
         assert!(text.contains("attempt to divide by zero"));
+
+        let md = to_markdown_comment(&report);
+        assert!(md.starts_with(PR_COMMENT_MARKER));
+        assert!(md.contains("1 counterexample(s) found"));
+        assert!(md.contains("`[COUNTEREXAMPLE]` `demo::divide`"));
+        assert!(md.contains("`a = 0, b = 0`"));
+        assert!(md.contains("```rust\n#[test]\nfn refute_regression_divide() {}\n```"));
+    }
+
+    #[test]
+    fn renders_empty_diff_markdown_cleanly() {
+        let report = RefuteReport::from_results(None, None, vec![]);
+        let md = to_markdown_comment(&report);
+        assert!(md.starts_with(PR_COMMENT_MARKER));
+        assert!(md.contains("No changed Rust functions detected in this diff."));
     }
 }
