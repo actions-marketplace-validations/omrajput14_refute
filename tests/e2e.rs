@@ -12,7 +12,7 @@ fn git(dir: &std::path::Path, args: &[&str]) {
 }
 
 #[test]
-fn end_to_end_finds_counterexample_and_bounded_pass_in_git_diff() {
+fn end_to_end_finds_counterexamples_across_pub_private_submodules_and_same_named_fns() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path();
 
@@ -23,8 +23,64 @@ fn end_to_end_finds_counterexample_and_bounded_pass_in_git_diff() {
     )
     .unwrap();
     fs::write(
+        repo.join("src/math.rs"),
+        r#"
+fn submod_checked_idx(items: &[u8], idx: usize) -> u8 {
+    items.get(idx).copied().unwrap_or(0)
+}
+
+pub fn use_submod(items: &[u8], idx: usize) -> u8 {
+    submod_checked_idx(items, idx)
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
         repo.join("src/lib.rs"),
-        "pub fn divide(a: i32, b: i32) -> i32 {\n    if b == 0 { 0 } else { a.saturating_div(b) }\n}\n\npub fn add_saturating(a: i32, b: i32) -> i32 {\n    a.saturating_add(b)\n}\n",
+        r#"
+use std::num::NonZeroI32;
+
+pub mod math;
+
+pub mod a {
+    pub fn parse(x: i32) -> i32 {
+        x.saturating_add(1)
+    }
+}
+
+pub mod b {
+    pub fn parse(x: i32) -> i32 {
+        x.saturating_sub(1)
+    }
+}
+
+mod internal {
+    pub fn inner_div(x: i32) -> i32 {
+        if x == 0 { 0 } else { 10 / x }
+    }
+}
+
+fn secret_denom_check(d: i32) -> Option<NonZeroI32> {
+    NonZeroI32::new(d)
+}
+
+fn private_div(a: i32, b: i32) -> i32 {
+    match secret_denom_check(b) {
+        Some(nz) => a.saturating_div(nz.get()),
+        None => 0,
+    }
+}
+
+pub fn divide(a: i32, b: i32) -> i32 {
+    let _ = internal::inner_div(a);
+    let _ = private_div(a, b);
+    if b == 0 { 0 } else { a.saturating_div(b) }
+}
+
+pub fn add_saturating(a: i32, b: i32) -> i32 {
+    a.saturating_add(b)
+}
+"#,
     )
     .unwrap();
 
@@ -34,10 +90,65 @@ fn end_to_end_finds_counterexample_and_bounded_pass_in_git_diff() {
     git(repo, &["add", "."]);
     git(repo, &["commit", "-m", "initial"]);
 
-    // Introduce a division-by-zero / overflow regression in `divide`, and touch `add_saturating`.
+    // Introduce panics in:
+    // - `src/lib.rs`: `a::parse` (pub), `internal::inner_div` (pub in private inline mod), `private_div` (private fn using sibling + `use`), `divide` (pub)
+    // - `src/math.rs`: `submod_checked_idx` (private fn in submodule file)
+    // Keep `b::parse` and `add_saturating` panic-free.
+    fs::write(
+        repo.join("src/math.rs"),
+        r#"
+fn submod_checked_idx(items: &[u8], idx: usize) -> u8 {
+    items[idx]
+}
+
+pub fn use_submod(items: &[u8], idx: usize) -> u8 {
+    submod_checked_idx(items, idx)
+}
+"#,
+    )
+    .unwrap();
     fs::write(
         repo.join("src/lib.rs"),
-        "pub fn divide(a: i32, b: i32) -> i32 {\n    a / b\n}\n\npub fn add_saturating(a: i32, b: i32) -> i32 {\n    a.saturating_add(b).saturating_add(1)\n}\n",
+        r#"
+use std::num::NonZeroI32;
+
+pub mod math;
+
+pub mod a {
+    pub fn parse(x: i32) -> i32 {
+        100 / x
+    }
+}
+
+pub mod b {
+    pub fn parse(x: i32) -> i32 {
+        x.saturating_sub(2)
+    }
+}
+
+mod internal {
+    pub fn inner_div(x: i32) -> i32 {
+        10 / x
+    }
+}
+
+fn secret_denom_check(d: i32) -> Option<NonZeroI32> {
+    NonZeroI32::new(d)
+}
+
+fn private_div(a: i32, b: i32) -> i32 {
+    let nz = secret_denom_check(b).unwrap();
+    a.saturating_div(nz.get())
+}
+
+pub fn divide(a: i32, b: i32) -> i32 {
+    a / b
+}
+
+pub fn add_saturating(a: i32, b: i32) -> i32 {
+    a.saturating_add(b).saturating_add(1)
+}
+"#,
     )
     .unwrap();
 
@@ -53,7 +164,9 @@ fn end_to_end_finds_counterexample_and_bounded_pass_in_git_diff() {
             "--cases",
             "64",
             "--timeout",
-            "120",
+            "60",
+            "--build-timeout",
+            "180",
             "--target-dir",
             target_cache.to_str().unwrap(),
         ])
@@ -63,37 +176,43 @@ fn end_to_end_finds_counterexample_and_bounded_pass_in_git_diff() {
     assert_eq!(
         output.status.code(),
         Some(1),
-        "expected exit code 1 when counterexample is found;\nstdout={}\nstderr={}",
+        "expected exit code 1;\nstdout={}\nstderr={}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
 
     let report: RefuteReport = serde_json::from_slice(&output.stdout).expect("valid JSON report");
-    assert_eq!(report.total_changed_functions, 2);
-    assert_eq!(report.counterexamples_found, 1);
-    assert_eq!(report.passed_bounded, 1);
+    assert_eq!(report.total_changed_functions, 7);
+    assert_eq!(report.counterexamples_found, 5);
+    assert_eq!(report.passed_bounded, 2);
+    assert_eq!(report.errors, 0);
 
-    let div_res = report
-        .results
-        .iter()
-        .find(|r| r.function.name == "divide")
-        .expect("divide result");
-    assert_eq!(div_res.status, VerificationStatus::CounterexampleFound);
-    let ce = div_res.counterexample.as_ref().expect("counterexample");
-    assert!(!ce.failing_input.is_empty());
-    assert!(
-        ce.panic_message
-            .as_deref()
-            .is_some_and(|m| m.contains("divide by zero") || m.contains("overflow")),
-        "unexpected panic message: {:?}",
-        ce.panic_message
-    );
-    assert!(ce.reproduction_test.contains("sample_target::divide"));
+    for expected_ce in [
+        "sample_target::divide",
+        "sample_target::private_div",
+        "sample_target::a::parse",
+        "sample_target::internal::inner_div",
+        "sample_target::math::submod_checked_idx",
+    ] {
+        let res = report
+            .results
+            .iter()
+            .find(|r| r.function.qualified_path == expected_ce)
+            .unwrap_or_else(|| panic!("missing result for {expected_ce}"));
+        assert_eq!(
+            res.status,
+            VerificationStatus::CounterexampleFound,
+            "expected counterexample for {expected_ce}: {:?}",
+            res
+        );
+    }
 
-    let add_res = report
-        .results
-        .iter()
-        .find(|r| r.function.name == "add_saturating")
-        .expect("add_saturating result");
-    assert_eq!(add_res.status, VerificationStatus::PassedBounded);
+    for expected_pass in ["sample_target::b::parse", "sample_target::add_saturating"] {
+        let res = report
+            .results
+            .iter()
+            .find(|r| r.function.qualified_path == expected_pass)
+            .unwrap_or_else(|| panic!("missing result for {expected_pass}"));
+        assert_eq!(res.status, VerificationStatus::PassedBounded);
+    }
 }

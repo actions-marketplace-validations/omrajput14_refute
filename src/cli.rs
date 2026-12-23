@@ -1,36 +1,24 @@
 use crate::ast::extract_changed_functions;
 use crate::diff::{parse_unified_diff, run_git_diff};
-use crate::generator::{GeneratorConfig, HarnessPlan, LlmProvider, generate_harness};
-use crate::model::{FunctionResult, RefuteReport, VerificationStatus};
+use crate::generator::{
+    GeneratorConfig, HarnessPlan, generate_harness, generate_via_template, sanitize_test_name,
+};
+use crate::model::{FunctionResult, GeneratorKind, RefuteReport, VerificationStatus};
 use crate::report::{to_json_pretty, to_text_summary};
-use crate::runner::{RunConfig, discover_crate_for_file, run_proptest_harness};
+use crate::runner::{
+    CrateInfo, RunConfig, discover_crate_for_file, run_proptest_harness, select_target_mode,
+};
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
+use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum OutputFormat {
     Text,
     Json,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum ProviderArg {
-    Openai,
-    Anthropic,
-    Gemini,
-}
-
-impl From<ProviderArg> for LlmProvider {
-    fn from(value: ProviderArg) -> Self {
-        match value {
-            ProviderArg::Openai => LlmProvider::OpenAiCompatible,
-            ProviderArg::Anthropic => LlmProvider::Anthropic,
-            ProviderArg::Gemini => LlmProvider::Gemini,
-        }
-    }
 }
 
 #[derive(Debug, Parser)]
@@ -60,9 +48,13 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     format: OutputFormat,
 
-    /// Per-function verification timeout in seconds
+    /// Per-function test execution timeout in seconds (excludes compilation)
     #[arg(long, default_value_t = 60)]
     timeout: u64,
+
+    /// Harness compilation timeout in seconds
+    #[arg(long, default_value_t = 180)]
+    build_timeout: u64,
 
     /// Number of proptest cases per function
     #[arg(long, default_value_t = 256)]
@@ -72,11 +64,7 @@ struct Cli {
     #[arg(long)]
     offline: bool,
 
-    /// LLM provider override
-    #[arg(long, value_enum)]
-    llm_provider: Option<ProviderArg>,
-
-    /// Custom OpenAI-compatible or provider API URL
+    /// OpenAI-compatible chat completions API URL
     #[arg(long, env = "REFUTE_LLM_URL")]
     llm_url: Option<String>,
 
@@ -88,9 +76,13 @@ struct Cli {
     #[arg(long, env = "REFUTE_API_KEY")]
     llm_api_key: Option<String>,
 
-    /// Optional shared Cargo target dir for harness compilation
+    /// Shared Cargo target directory (defaults to $CARGO_TARGET_DIR or OS temp cache)
     #[arg(long)]
     target_dir: Option<PathBuf>,
+
+    /// Exit with code 1 if any function ends in `error` or `timed_out`
+    #[arg(long)]
+    fail_on_error: bool,
 
     /// Only list changed functions without generating or running harnesses
     #[arg(long)]
@@ -99,8 +91,8 @@ struct Cli {
 
 pub fn run_cli() -> ExitCode {
     match run() {
-        Ok(has_failures) => {
-            if has_failures {
+        Ok(should_fail) => {
+            if should_fail {
                 ExitCode::from(1)
             } else {
                 ExitCode::SUCCESS
@@ -113,9 +105,20 @@ pub fn run_cli() -> ExitCode {
     }
 }
 
+fn is_cargo_subcommand_invocation(raw_args: &[String]) -> bool {
+    let Some(argv0) = raw_args.first() else {
+        return false;
+    };
+    let stem = Path::new(argv0)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    stem == "cargo-refute" && raw_args.get(1).is_some_and(|arg| arg == "refute")
+}
+
 fn run() -> Result<bool> {
     let mut raw_args: Vec<String> = std::env::args().collect();
-    if raw_args.get(1).is_some_and(|arg| arg == "refute") {
+    if is_cargo_subcommand_invocation(&raw_args) {
         raw_args.remove(1);
     }
     let cli = Cli::parse_from(raw_args);
@@ -134,7 +137,6 @@ fn run() -> Result<bool> {
     let file_diffs = parse_unified_diff(&diff_text);
     let gen_config = GeneratorConfig {
         offline: cli.offline,
-        provider: cli.llm_provider.map(Into::into),
         api_url: cli.llm_url.clone(),
         api_key: cli.llm_api_key.clone(),
         model: cli.llm_model.clone(),
@@ -142,10 +144,12 @@ fn run() -> Result<bool> {
     };
     let run_config = RunConfig {
         timeout_secs: cli.timeout,
+        build_timeout_secs: cli.build_timeout,
         target_dir: cli.target_dir.clone(),
     };
 
     let scratch = tempfile::tempdir().context("failed to create temporary scratch directory")?;
+    let mut crate_cache: HashMap<PathBuf, Option<CrateInfo>> = HashMap::new();
     let mut results = Vec::new();
 
     for file_diff in &file_diffs {
@@ -155,9 +159,16 @@ fn run() -> Result<bool> {
         }
         let source = fs::read_to_string(&abs_path)
             .with_context(|| format!("failed to read `{}`", abs_path.display()))?;
-        let crate_info = discover_crate_for_file(&repo_root, &file_diff.path)?;
+        let cache_key = abs_path.parent().unwrap_or(&repo_root).to_path_buf();
+        let crate_info = match crate_cache.get(&cache_key) {
+            Some(cached) => cached.clone(),
+            None => {
+                let discovered = discover_crate_for_file(&repo_root, &file_diff.path)?;
+                crate_cache.insert(cache_key, discovered.clone());
+                discovered
+            }
+        };
         let crate_name = crate_info.as_ref().map(|c| c.package_name.as_str());
-        let crate_has_lib = crate_info.as_ref().is_some_and(|c| c.has_lib);
 
         let changed_fns = extract_changed_functions(
             crate_name,
@@ -179,15 +190,48 @@ fn run() -> Result<bool> {
                 continue;
             }
 
-            match generate_harness(&func, crate_has_lib, &gen_config) {
+            let target_mode = select_target_mode(&func, crate_info.as_ref());
+            match generate_harness(&func, target_mode, &gen_config) {
                 Ok(HarnessPlan::Ready(harness)) => {
-                    let res = run_proptest_harness(
+                    let mut res = run_proptest_harness(
                         &func,
                         &harness,
                         crate_info.as_ref(),
+                        target_mode,
+                        &repo_root,
                         scratch.path(),
                         &run_config,
                     )?;
+
+                    // If an LLM-generated harness errored (e.g. failed to compile),
+                    // fall back once to the deterministic template generator.
+                    if res.status == VerificationStatus::Error
+                        && matches!(harness.generator, GeneratorKind::Llm { .. })
+                    {
+                        let test_name = sanitize_test_name(&func);
+                        if let Ok(HarnessPlan::Ready(mut fallback)) = generate_via_template(
+                            &func,
+                            &test_name,
+                            target_mode,
+                            gen_config.cases,
+                        ) {
+                            let llm_err = res.message.clone().unwrap_or_default();
+                            fallback.notes.push(format!(
+                                "LLM harness failed execution/build ({llm_err}); fell back to template."
+                            ));
+                            let fallback_scratch = scratch.path().join("fallback");
+                            res = run_proptest_harness(
+                                &func,
+                                &fallback,
+                                crate_info.as_ref(),
+                                target_mode,
+                                &repo_root,
+                                &fallback_scratch,
+                                &run_config,
+                            )?;
+                        }
+                    }
+
                     results.push(res);
                 }
                 Ok(HarnessPlan::Skip(reason)) => {
@@ -220,5 +264,25 @@ fn run() -> Result<bool> {
         OutputFormat::Text => print!("{}", to_text_summary(&report)),
     }
 
-    Ok(report.has_failures())
+    let should_fail =
+        report.has_failures() || (cli.fail_on_error && report.has_errors_or_timeouts());
+    Ok(should_fail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_subcommand_only_for_cargo_refute() {
+        assert!(is_cargo_subcommand_invocation(&[
+            "/usr/local/bin/cargo-refute".to_string(),
+            "refute".to_string(),
+            "--offline".to_string(),
+        ]));
+        assert!(!is_cargo_subcommand_invocation(&[
+            "/usr/local/bin/refute".to_string(),
+            "refute".to_string(),
+        ]));
+    }
 }

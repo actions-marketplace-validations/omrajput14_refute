@@ -12,8 +12,14 @@ pub struct FileDiff {
 /// Runs `git diff` in `repo_root` with zero context lines.
 pub fn run_git_diff(repo_root: &Path, base: Option<&str>, head: Option<&str>) -> Result<String> {
     let mut cmd = Command::new("git");
-    cmd.current_dir(repo_root)
-        .args(["diff", "--unified=0", "--no-color", "--no-ext-diff"]);
+    cmd.current_dir(repo_root).args([
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--unified=0",
+        "--no-color",
+        "--no-ext-diff",
+    ]);
 
     match (base, head) {
         (Some(b), Some(h)) => {
@@ -164,7 +170,7 @@ fn parse_hunk_new_start(header: &str) -> Option<usize> {
     let plus_idx = header.find('+')?;
     let after_plus = &header[plus_idx + 1..];
     let end_idx = after_plus
-        .find(|c: char| c == ',' || c == ' ')
+        .find([',', ' '])
         .unwrap_or(after_plus.len());
     after_plus[..end_idx].parse::<usize>().ok()
 }

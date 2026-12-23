@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
-use syn::{Attribute, FnArg, ImplItemFn, ItemFn, ItemImpl, ItemMod, Pat, ReturnType, Signature, Type, Visibility};
+use syn::{Attribute, FnArg, ImplItemFn, ItemFn, ItemImpl, ItemMod, Pat, ReturnType, Signature, Visibility};
 
 /// Extracts all Rust functions in `source` whose line span intersects `changed_lines`.
 pub fn extract_changed_functions(
@@ -26,6 +26,7 @@ pub fn extract_changed_functions(
         lines: &lines,
         changed_lines,
         module_path: base_module_path,
+        enclosing_mods_public: true,
         impl_type: None,
         results: Vec::new(),
     };
@@ -71,6 +72,7 @@ struct FnVisitor<'a> {
     lines: &'a [&'a str],
     changed_lines: &'a BTreeSet<usize>,
     module_path: Vec<String>,
+    enclosing_mods_public: bool,
     impl_type: Option<String>,
     results: Vec<ChangedFunction>,
 }
@@ -109,7 +111,7 @@ impl<'a> FnVisitor<'a> {
         path_segments.push(name.clone());
 
         let qualified_path = path_segments.join("::");
-        let is_pub = matches!(vis, Visibility::Public(_));
+        let is_pub = self.enclosing_mods_public && matches!(vis, Visibility::Public(_));
         let params = extract_params(sig);
         let return_type = extract_return_type(&sig.output);
         let signature = format_signature(vis, sig);
@@ -140,9 +142,12 @@ impl<'ast, 'a> Visit<'ast> for FnVisitor<'a> {
         if has_cfg_test_attr(&node.attrs) {
             return;
         }
+        let prev_pub = self.enclosing_mods_public;
+        self.enclosing_mods_public = prev_pub && matches!(node.vis, Visibility::Public(_));
         self.module_path.push(node.ident.to_string());
         visit::visit_item_mod(self, node);
         self.module_path.pop();
+        self.enclosing_mods_public = prev_pub;
     }
 
     fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
@@ -181,11 +186,14 @@ fn has_cfg_test_attr(attrs: &[Attribute]) -> bool {
         if !attr.path().is_ident("cfg") {
             return false;
         }
-        attr.meta
-            .to_token_stream()
-            .to_string()
-            .replace(' ', "")
-            .contains("cfg(test)")
+        let mut is_test = false;
+        let _ = attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("test") {
+                is_test = true;
+            }
+            Ok(())
+        });
+        is_test
     })
 }
 
@@ -241,7 +249,6 @@ fn compact_tokens<T: ToTokens>(node: &T) -> String {
         .replace(" : ", ": ")
         .replace("& ", "&")
         .replace(" ;", ";")
-        .replace(" -> ", " -> ")
         .trim()
         .to_string()
 }
@@ -256,11 +263,6 @@ fn slice_lines(lines: &[&str], start_line: usize, end_line: usize) -> String {
         return String::new();
     }
     lines[start_idx..end_idx].join("\n")
-}
-
-#[allow(dead_code)]
-fn _is_reference_type(ty: &Type) -> bool {
-    matches!(ty, Type::Reference(_))
 }
 
 #[cfg(test)]
@@ -317,5 +319,20 @@ mod tests {
             module_path_from_file("src/net/mod.rs"),
             vec!["net"]
         );
+    }
+
+    #[test]
+    fn pub_fn_in_private_mod_is_not_marked_public() {
+        let src = r#"
+mod internal {
+    pub fn helper(x: i32) -> i32 {
+        x + 1
+    }
+}
+"#;
+        let changed = BTreeSet::from([4usize]);
+        let funcs = extract_changed_functions(Some("demo"), "src/lib.rs", src, &changed).unwrap();
+        assert_eq!(funcs.len(), 1);
+        assert!(!funcs[0].is_pub);
     }
 }

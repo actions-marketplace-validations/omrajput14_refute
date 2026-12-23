@@ -1,23 +1,41 @@
+use crate::generator::HarnessTargetMode;
 use crate::model::{
     ChangedFunction, Counterexample, FunctionResult, GeneratedHarness, VerificationStatus,
 };
 use anyhow::{Context, Result};
-use std::fs;
+use serde_json::Value;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct ResolvedDep {
+    pub name: String,
+    pub rename: Option<String>,
+    pub req: String,
+    pub path: Option<PathBuf>,
+    pub kind: Option<String>,
+    pub optional: bool,
+    pub uses_default_features: bool,
+    pub features: Vec<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct CrateInfo {
     pub manifest_dir: PathBuf,
     pub package_name: String,
+    pub version: String,
+    pub edition: String,
     pub has_lib: bool,
+    pub dependencies: Vec<ResolvedDep>,
 }
 
 #[derive(Debug, Clone)]
 pub struct RunConfig {
     pub timeout_secs: u64,
+    pub build_timeout_secs: u64,
     pub target_dir: Option<PathBuf>,
 }
 
@@ -25,12 +43,13 @@ impl Default for RunConfig {
     fn default() -> Self {
         Self {
             timeout_secs: 60,
+            build_timeout_secs: 180,
             target_dir: None,
         }
     }
 }
 
-/// Finds the nearest Cargo package manifest enclosing `file_path` within `repo_root`.
+/// Discovers the Cargo package enclosing `file_path` using `cargo metadata`.
 pub fn discover_crate_for_file(repo_root: &Path, file_path: &str) -> Result<Option<CrateInfo>> {
     let abs_file = repo_root.join(file_path);
     let mut dir = abs_file.parent().unwrap_or(repo_root);
@@ -38,25 +57,17 @@ pub fn discover_crate_for_file(repo_root: &Path, file_path: &str) -> Result<Opti
         .canonicalize()
         .unwrap_or_else(|_| repo_root.to_path_buf());
 
+    let mut found_manifest: Option<PathBuf> = None;
     loop {
-        let manifest_path = dir.join("Cargo.toml");
-        if manifest_path.is_file() {
-            let content = fs::read_to_string(&manifest_path)
-                .with_context(|| format!("failed to read `{}`", manifest_path.display()))?;
+        let candidate = dir.join("Cargo.toml");
+        if candidate.is_file() {
+            let content = fs::read_to_string(&candidate)
+                .with_context(|| format!("failed to read `{}`", candidate.display()))?;
             let parsed: toml::Value = toml::from_str(&content)
-                .with_context(|| format!("failed to parse `{}`", manifest_path.display()))?;
-
-            if let Some(pkg_name) = parsed
-                .get("package")
-                .and_then(|p| p.get("name"))
-                .and_then(|n| n.as_str())
-            {
-                let has_lib = parsed.get("lib").is_some() || dir.join("src/lib.rs").is_file();
-                return Ok(Some(CrateInfo {
-                    manifest_dir: dir.to_path_buf(),
-                    package_name: pkg_name.to_string(),
-                    has_lib,
-                }));
+                .with_context(|| format!("failed to parse `{}`", candidate.display()))?;
+            if parsed.get("package").is_some() {
+                found_manifest = Some(candidate);
+                break;
             }
         }
 
@@ -70,100 +81,251 @@ pub fn discover_crate_for_file(repo_root: &Path, file_path: &str) -> Result<Opti
         }
     }
 
+    let Some(manifest_path) = found_manifest else {
+        return Ok(None);
+    };
+
+    let output = Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1", "--manifest-path"])
+        .arg(&manifest_path)
+        .output()
+        .context("failed to execute `cargo metadata`")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("`cargo metadata` failed: {}", stderr.trim());
+    }
+
+    let meta: Value =
+        serde_json::from_slice(&output.stdout).context("invalid JSON from `cargo metadata`")?;
+    let canon_manifest = manifest_path
+        .canonicalize()
+        .unwrap_or_else(|_| manifest_path.clone());
+
+    let packages = meta["packages"]
+        .as_array()
+        .context("missing `packages` in `cargo metadata`")?;
+
+    for pkg in packages {
+        let Some(pkg_manifest_str) = pkg["manifest_path"].as_str() else {
+            continue;
+        };
+        let pkg_manifest = PathBuf::from(pkg_manifest_str);
+        let canon_pkg_manifest = pkg_manifest.canonicalize().unwrap_or(pkg_manifest);
+        if canon_pkg_manifest == canon_manifest {
+            let package_name = pkg["name"]
+                .as_str()
+                .context("missing package name in `cargo metadata`")?
+                .to_string();
+            let version = pkg["version"].as_str().unwrap_or("0.1.0").to_string();
+            let edition = pkg["edition"].as_str().unwrap_or("2021").to_string();
+            let has_lib = pkg["targets"].as_array().is_some_and(|targets| {
+                targets.iter().any(|t| {
+                    t["kind"].as_array().is_some_and(|kinds| {
+                        kinds.iter().any(|k| {
+                            matches!(
+                                k.as_str(),
+                                Some("lib" | "rlib" | "dylib" | "staticlib" | "cdylib" | "proc-macro")
+                            )
+                        })
+                    })
+                })
+            });
+            let dependencies = pkg["dependencies"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|d| {
+                            Some(ResolvedDep {
+                                name: d["name"].as_str()?.to_string(),
+                                rename: d["rename"].as_str().map(ToOwned::to_owned),
+                                req: d["req"].as_str().unwrap_or("*").to_string(),
+                                path: d["path"].as_str().map(PathBuf::from),
+                                kind: d["kind"].as_str().map(ToOwned::to_owned),
+                                optional: d["optional"].as_bool().unwrap_or(false),
+                                uses_default_features: d["uses_default_features"]
+                                    .as_bool()
+                                    .unwrap_or(true),
+                                features: d["features"]
+                                    .as_array()
+                                    .map(|f| {
+                                        f.iter()
+                                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let manifest_dir = manifest_path
+                .parent()
+                .unwrap_or(repo_root)
+                .to_path_buf();
+
+            return Ok(Some(CrateInfo {
+                manifest_dir,
+                package_name,
+                version,
+                edition,
+                has_lib,
+                dependencies,
+            }));
+        }
+    }
+
     Ok(None)
 }
 
-/// Executes a generated `proptest` harness in an isolated scratch crate with a strict timeout.
+/// Determines how a changed function should be compiled and invoked.
+pub fn select_target_mode(func: &ChangedFunction, crate_info: Option<&CrateInfo>) -> HarnessTargetMode {
+    match crate_info {
+        Some(info) if info.has_lib && func.is_pub => HarnessTargetMode::ExternalCrate,
+        Some(_) => HarnessTargetMode::InCrateModule,
+        None => HarnessTargetMode::StandaloneInline,
+    }
+}
+
+/// Executes a generated `proptest` harness with separated build/test timeouts,
+/// deadlock-free log redirection, process-group cleanup, and env scrubbing.
 pub fn run_proptest_harness(
     func: &ChangedFunction,
     harness: &GeneratedHarness,
     crate_info: Option<&CrateInfo>,
+    target_mode: HarnessTargetMode,
+    repo_root: &Path,
     scratch_root: &Path,
     config: &RunConfig,
 ) -> Result<FunctionResult> {
     let start = Instant::now();
     let case_dir = scratch_root.join(&harness.test_name);
-    let tests_dir = case_dir.join("tests");
-    fs::create_dir_all(&tests_dir)?;
+    fs::create_dir_all(&case_dir)?;
 
-    let mut manifest = String::from(
-        "[package]\nname = \"refute-harness\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nproptest = \"1\"\n",
-    );
-
-    if let Some(info) = crate_info
-        && info.has_lib
-        && func.is_pub
-    {
-        let dep_name = info.package_name.replace('-', "_");
-        let path_escaped = info
-            .manifest_dir
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
-        if dep_name == info.package_name {
-            manifest.push_str(&format!("{dep_name} = {{ path = \"{path_escaped}\" }}\n"));
-        } else {
-            manifest.push_str(&format!(
-                "{dep_name} = {{ package = \"{}\", path = \"{path_escaped}\" }}\n",
-                info.package_name
-            ));
-        }
-    }
-
-    fs::write(case_dir.join("Cargo.toml"), manifest)?;
-    fs::write(tests_dir.join("harness.rs"), &harness.code)?;
+    let (manifest_path, build_args) = prepare_harness_package(
+        func,
+        harness,
+        crate_info,
+        target_mode,
+        repo_root,
+        &case_dir,
+    )?;
 
     let target_dir = config
         .target_dir
         .clone()
         .or_else(|| std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from))
-        .unwrap_or_else(|| scratch_root.join("shared-target"));
+        .unwrap_or_else(|| std::env::temp_dir().join("refute-target-cache"));
 
-    let mut cmd = Command::new("cargo");
-    cmd.arg("test")
+    // Phase A: Compile test binary (`cargo test --no-run --message-format=json`).
+    let mut build_cmd = Command::new("cargo");
+    build_cmd
+        .arg("test")
+        .arg("--no-run")
+        .arg("--message-format=json")
         .arg("--manifest-path")
-        .arg(case_dir.join("Cargo.toml"))
+        .arg(&manifest_path)
         .arg("--target-dir")
-        .arg(&target_dir)
-        .arg("--test")
-        .arg("harness")
-        .arg("--")
-        .arg("--nocapture")
-        .env("RUST_BACKTRACE", "0")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .arg(&target_dir);
+    for arg in &build_args {
+        build_cmd.arg(arg);
+    }
+    scrub_secret_env(&mut build_cmd);
 
-    let mut child = cmd.spawn().context("failed to spawn `cargo test`")?;
-    let timeout = Duration::from_secs(config.timeout_secs.max(1));
+    let build_out = run_with_timeout(
+        build_cmd,
+        &case_dir.join("build.stdout.log"),
+        &case_dir.join("build.stderr.log"),
+        Duration::from_secs(config.build_timeout_secs.max(1)),
+    )
+    .context("failed to compile test harness with `cargo test --no-run`")?;
 
-    loop {
-        if let Some(status) = child.try_wait().context("failed to poll `cargo test`")? {
-            let output = child
-                .wait_with_output()
-                .context("failed to collect `cargo test` output")?;
-            let duration_ms = start.elapsed().as_millis() as u64;
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let combined = format!("{stdout}\n{stderr}");
+    if build_out.timed_out {
+        return Ok(FunctionResult {
+            function: func.clone(),
+            status: VerificationStatus::TimedOut,
+            harness: Some(harness.clone()),
+            counterexample: None,
+            duration_ms: start.elapsed().as_millis() as u64,
+            message: Some(format!(
+                "harness compilation exceeded {}s build timeout",
+                config.build_timeout_secs
+            )),
+        });
+    }
 
-            if status.success() {
-                return Ok(FunctionResult {
-                    function: func.clone(),
-                    status: VerificationStatus::PassedBounded,
-                    harness: Some(harness.clone()),
-                    counterexample: None,
-                    duration_ms,
-                    message: None,
-                });
-            }
+    if !build_out.status.is_some_and(|s| s.success()) {
+        return Ok(FunctionResult {
+            function: func.clone(),
+            status: VerificationStatus::Error,
+            harness: Some(harness.clone()),
+            counterexample: None,
+            duration_ms: start.elapsed().as_millis() as u64,
+            message: Some(summarize_failure(&format!(
+                "{}\n{}",
+                build_out.stdout, build_out.stderr
+            ))),
+        });
+    }
 
-            if let Some(ce) = parse_proptest_counterexample(func, crate_info, &combined) {
+    let test_exes = extract_test_executables(&build_out.stdout);
+    if test_exes.is_empty() {
+        return Ok(FunctionResult {
+            function: func.clone(),
+            status: VerificationStatus::Error,
+            harness: Some(harness.clone()),
+            counterexample: None,
+            duration_ms: start.elapsed().as_millis() as u64,
+            message: Some("cargo build succeeded but produced no test executable".to_string()),
+        });
+    }
+
+    // Phase B: Execute the compiled test binary directly under the per-function timeout.
+    let mut executed_any_test = false;
+    for (idx, exe) in test_exes.iter().enumerate() {
+        let mut run_cmd = Command::new(exe);
+        run_cmd.current_dir(&case_dir);
+        run_cmd.arg(&harness.test_name);
+        if target_mode != HarnessTargetMode::InCrateModule {
+            run_cmd.arg("--exact");
+        }
+        run_cmd.arg("--nocapture");
+        apply_strict_test_env(&mut run_cmd);
+
+        let run_out = run_with_timeout(
+            run_cmd,
+            &case_dir.join(format!("run_{idx}.stdout.log")),
+            &case_dir.join(format!("run_{idx}.stderr.log")),
+            Duration::from_secs(config.timeout_secs.max(1)),
+        )
+        .with_context(|| format!("failed to execute test binary `{}`", exe.display()))?;
+
+        if run_out.timed_out {
+            return Ok(FunctionResult {
+                function: func.clone(),
+                status: VerificationStatus::TimedOut,
+                harness: Some(harness.clone()),
+                counterexample: None,
+                duration_ms: start.elapsed().as_millis() as u64,
+                message: Some(format!(
+                    "test execution exceeded {}s timeout",
+                    config.timeout_secs
+                )),
+            });
+        }
+
+        let combined = format!("{}\n{}", run_out.stdout, run_out.stderr);
+        if !combined.contains("running 0 tests") {
+            executed_any_test = true;
+        }
+        if !run_out.status.is_some_and(|s| s.success()) {
+            if let Some(ce) = parse_proptest_counterexample(func, target_mode, &combined) {
                 return Ok(FunctionResult {
                     function: func.clone(),
                     status: VerificationStatus::CounterexampleFound,
                     harness: Some(harness.clone()),
                     counterexample: Some(ce),
-                    duration_ms,
+                    duration_ms: start.elapsed().as_millis() as u64,
                     message: None,
                 });
             }
@@ -173,42 +335,388 @@ pub fn run_proptest_harness(
                 status: VerificationStatus::Error,
                 harness: Some(harness.clone()),
                 counterexample: None,
-                duration_ms,
+                duration_ms: start.elapsed().as_millis() as u64,
                 message: Some(summarize_failure(&combined)),
             });
         }
-
-        if start.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(FunctionResult {
-                function: func.clone(),
-                status: VerificationStatus::TimedOut,
-                harness: Some(harness.clone()),
-                counterexample: None,
-                duration_ms: start.elapsed().as_millis() as u64,
-                message: Some(format!(
-                    "cargo test exceeded {}s timeout",
-                    config.timeout_secs
-                )),
-            });
-        }
-
-        thread::sleep(Duration::from_millis(50));
     }
+
+    if !executed_any_test {
+        return Ok(FunctionResult {
+            function: func.clone(),
+            status: VerificationStatus::Error,
+            harness: Some(harness.clone()),
+            counterexample: None,
+            duration_ms: start.elapsed().as_millis() as u64,
+            message: Some(format!(
+                "test binary matched 0 tests for filter `{}`",
+                harness.test_name
+            )),
+        });
+    }
+
+    Ok(FunctionResult {
+        function: func.clone(),
+        status: VerificationStatus::PassedBounded,
+        harness: Some(harness.clone()),
+        counterexample: None,
+        duration_ms: start.elapsed().as_millis() as u64,
+        message: None,
+    })
+}
+
+fn prepare_harness_package(
+    func: &ChangedFunction,
+    harness: &GeneratedHarness,
+    crate_info: Option<&CrateInfo>,
+    target_mode: HarnessTargetMode,
+    repo_root: &Path,
+    case_dir: &Path,
+) -> Result<(PathBuf, Vec<&'static str>)> {
+    match target_mode {
+        HarnessTargetMode::ExternalCrate | HarnessTargetMode::StandaloneInline => {
+            let tests_dir = case_dir.join("tests");
+            fs::create_dir_all(&tests_dir)?;
+
+            let edition = crate_info
+                .map(|c| c.edition.as_str())
+                .unwrap_or("2021");
+            let mut manifest = format!(
+                "[package]\nname = \"refute-harness\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n\n[dependencies]\nproptest = \"1\"\n"
+            );
+
+            if target_mode == HarnessTargetMode::ExternalCrate
+                && let Some(info) = crate_info
+            {
+                let dep_name = info.package_name.replace('-', "_");
+                let path_escaped = escape_toml_str(&info.manifest_dir.to_string_lossy());
+                if dep_name == info.package_name {
+                    manifest.push_str(&format!("{dep_name} = {{ path = \"{path_escaped}\" }}\n"));
+                } else {
+                    manifest.push_str(&format!(
+                        "{dep_name} = {{ package = \"{}\", path = \"{path_escaped}\" }}\n",
+                        info.package_name
+                    ));
+                }
+            }
+
+            let manifest_path = case_dir.join("Cargo.toml");
+            fs::write(&manifest_path, manifest)?;
+            fs::write(tests_dir.join("harness.rs"), &harness.code)?;
+            Ok((manifest_path, vec!["--test", "harness"]))
+        }
+        HarnessTargetMode::InCrateModule => {
+            let info = crate_info.context("InCrateModule mode requires CrateInfo")?;
+            let crate_copy = case_dir.join("crate");
+            copy_dir_filtered(&info.manifest_dir, &crate_copy)?;
+
+            // Rewrite copied Cargo.toml with standalone [workspace], resolved workspace-inherited
+            // fields/dependencies, absolutized path deps, and `proptest = "1"` under [dev-dependencies].
+            let manifest_path = crate_copy.join("Cargo.toml");
+            let raw_toml = fs::read_to_string(&manifest_path)?;
+            let mut doc: toml::Value = toml::from_str(&raw_toml)?;
+            if let Some(table) = doc.as_table_mut() {
+                table
+                    .entry("workspace")
+                    .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+                resolve_workspace_package_fields(table, info);
+                resolve_and_absolutize_deps(table, info);
+                let dev_deps = table
+                    .entry("dev-dependencies")
+                    .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+                if let Some(dev_table) = dev_deps.as_table_mut() {
+                    dev_table
+                        .entry("proptest")
+                        .or_insert_with(|| toml::Value::String("1".to_string()));
+                }
+            }
+            fs::write(&manifest_path, toml::to_string_pretty(&doc)?)?;
+
+            // Locate the target source file inside the copied crate and append #[cfg(test)].
+            let abs_target = repo_root.join(&func.file_path);
+            let rel_inside_crate = abs_target
+                .strip_prefix(&info.manifest_dir)
+                .with_context(|| {
+                    format!(
+                        "file `{}` is outside crate `{}`",
+                        abs_target.display(),
+                        info.manifest_dir.display()
+                    )
+                })?;
+            let copied_source_file = crate_copy.join(rel_inside_crate);
+            let existing = fs::read_to_string(&copied_source_file)?;
+            let injected = format!(
+                "{existing}\n\n#[cfg(test)]\nmod __refute_tests {{\n    use super::*;\n{}\n}}\n",
+                harness.code
+            );
+            fs::write(&copied_source_file, injected)?;
+
+            let args = if info.has_lib {
+                vec!["--lib"]
+            } else {
+                vec!["--bins"]
+            };
+            Ok((manifest_path, args))
+        }
+    }
+}
+
+fn is_workspace_inherited(val: &toml::Value) -> bool {
+    val.as_table()
+        .and_then(|t| t.get("workspace"))
+        .and_then(|w| w.as_bool())
+        == Some(true)
+}
+
+fn resolve_workspace_package_fields(
+    manifest: &mut toml::map::Map<String, toml::Value>,
+    info: &CrateInfo,
+) {
+    let Some(toml::Value::Table(pkg)) = manifest.get_mut("package") else {
+        return;
+    };
+    if pkg.get("version").is_some_and(is_workspace_inherited) {
+        pkg.insert("version".to_string(), toml::Value::String(info.version.clone()));
+    }
+    if pkg.get("edition").is_some_and(is_workspace_inherited) {
+        pkg.insert("edition".to_string(), toml::Value::String(info.edition.clone()));
+    }
+    let drop_keys: Vec<String> = pkg
+        .iter()
+        .filter(|(_, v)| is_workspace_inherited(v))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in drop_keys {
+        pkg.remove(&key);
+    }
+}
+
+fn resolve_and_absolutize_deps(
+    manifest: &mut toml::map::Map<String, toml::Value>,
+    info: &CrateInfo,
+) {
+    let sections = [
+        ("dependencies", None),
+        ("dev-dependencies", Some("dev")),
+        ("build-dependencies", Some("build")),
+    ];
+    for (section, expected_kind) in sections {
+        let Some(toml::Value::Table(deps)) = manifest.get_mut(section) else {
+            continue;
+        };
+        for (dep_key, val) in deps.iter_mut() {
+            if is_workspace_inherited(val)
+                && let Some(resolved) = info.dependencies.iter().find(|d| {
+                    let key_match = d.rename.as_deref().unwrap_or(&d.name) == dep_key;
+                    let kind_match = d.kind.as_deref() == expected_kind;
+                    key_match && kind_match
+                })
+            {
+                let mut tbl = toml::map::Map::new();
+                tbl.insert("version".to_string(), toml::Value::String(resolved.req.clone()));
+                if resolved.rename.is_some() {
+                    tbl.insert("package".to_string(), toml::Value::String(resolved.name.clone()));
+                }
+                if let Some(path) = &resolved.path {
+                    tbl.insert(
+                        "path".to_string(),
+                        toml::Value::String(path.to_string_lossy().into_owned()),
+                    );
+                }
+                if !resolved.uses_default_features {
+                    tbl.insert("default-features".to_string(), toml::Value::Boolean(false));
+                }
+                if !resolved.features.is_empty() {
+                    tbl.insert(
+                        "features".to_string(),
+                        toml::Value::Array(
+                            resolved
+                                .features
+                                .iter()
+                                .map(|f| toml::Value::String(f.clone()))
+                                .collect(),
+                        ),
+                    );
+                }
+                if resolved.optional {
+                    tbl.insert("optional".to_string(), toml::Value::Boolean(true));
+                }
+                *val = toml::Value::Table(tbl);
+                continue;
+            }
+            if let toml::Value::Table(dep_tbl) = val
+                && let Some(toml::Value::String(rel)) = dep_tbl.get_mut("path")
+            {
+                let p = Path::new(rel.as_str());
+                if p.is_relative() {
+                    *rel = info.manifest_dir.join(p).to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+}
+
+fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == "target" || name == ".git" {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copy_dir_filtered(&src_path, &dst_path)?;
+        } else if file_type.is_file() {
+            fs::copy(&src_path, &dst_path)?;
+        } else if file_type.is_symlink()
+            && let Ok(meta) = fs::metadata(&src_path)
+        {
+            if meta.is_dir() {
+                copy_dir_filtered(&src_path, &dst_path)?;
+            } else if meta.is_file() {
+                fs::copy(&src_path, &dst_path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn escape_toml_str(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+struct ProcessOutput {
+    status: Option<ExitStatus>,
+    timed_out: bool,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_with_timeout(
+    mut cmd: Command,
+    stdout_path: &Path,
+    stderr_path: &Path,
+    timeout: Duration,
+) -> Result<ProcessOutput> {
+    let stdout_file = File::create(stdout_path)?;
+    let stderr_file = File::create(stderr_path)?;
+    cmd.stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn().context("failed to spawn child process")?;
+    let start = Instant::now();
+
+    let (status, timed_out) = loop {
+        if let Some(status) = child.try_wait().context("failed to poll child process")? {
+            break (Some(status), false);
+        }
+        if start.elapsed() >= timeout {
+            kill_process_tree(&mut child);
+            break (None, true);
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+
+    let stdout = fs::read_to_string(stdout_path).unwrap_or_default();
+    let stderr = fs::read_to_string(stderr_path).unwrap_or_default();
+
+    Ok(ProcessOutput {
+        status,
+        timed_out,
+        stdout,
+        stderr,
+    })
+}
+
+fn kill_process_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pgid = format!("-{}", child.id());
+        let _ = Command::new("kill")
+            .args(["-KILL", &pgid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+const SECRET_ENV_VARS: &[&str] = &[
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "REFUTE_API_KEY",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "CARGO_REGISTRY_TOKEN",
+];
+
+fn scrub_secret_env(cmd: &mut Command) {
+    for var in SECRET_ENV_VARS {
+        cmd.env_remove(var);
+    }
+}
+
+fn apply_strict_test_env(cmd: &mut Command) {
+    const ALLOWED: &[&str] = &[
+        "PATH",
+        "HOME",
+        "USER",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "TERM",
+        "LANG",
+        "LC_ALL",
+        "RUST_TEST_THREADS",
+    ];
+    cmd.env_clear();
+    for key in ALLOWED {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.env("RUST_BACKTRACE", "0");
+}
+
+fn extract_test_executables(cargo_json_stdout: &str) -> Vec<PathBuf> {
+    let mut exes = Vec::new();
+    for line in cargo_json_stdout.lines() {
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if val["reason"].as_str() == Some("compiler-artifact")
+            && val["profile"]["test"].as_bool() == Some(true)
+            && let Some(exe) = val["executable"].as_str()
+        {
+            exes.push(PathBuf::from(exe));
+        }
+    }
+    exes
 }
 
 /// Extracts a shrunk counterexample and panic message from `proptest` test output.
 pub fn parse_proptest_counterexample(
     func: &ChangedFunction,
-    crate_info: Option<&CrateInfo>,
+    target_mode: HarnessTargetMode,
     output: &str,
 ) -> Option<Counterexample> {
     let failing_input = extract_minimal_failing_input(output)?;
     let panic_message = extract_panic_message(output);
-    let use_external_call = func.is_pub && crate_info.is_some_and(|c| c.has_lib);
-    let reproduction_test =
-        build_reproduction_test(func, &failing_input, use_external_call);
+    let reproduction_test = build_reproduction_test(func, &failing_input, target_mode);
 
     Some(Counterexample {
         failing_input,
@@ -248,7 +756,6 @@ fn extract_minimal_failing_input(output: &str) -> Option<String> {
 }
 
 fn extract_panic_message(output: &str) -> Option<String> {
-    // Prefer proptest's concise `Test failed: <reason>.` summary when present.
     for line in output.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("Test failed:") {
@@ -259,15 +766,14 @@ fn extract_panic_message(output: &str) -> Option<String> {
         }
     }
 
-    // Fallback to standard Rust panic header: `thread '...' panicked at <loc>:\n<msg>`.
     let mut lines = output.lines();
     while let Some(line) = lines.next() {
-        if line.contains("panicked at ") {
-            if let Some(next_line) = lines.next() {
-                let msg = next_line.trim();
-                if !msg.is_empty() {
-                    return Some(msg.to_string());
-                }
+        if line.contains("panicked at ")
+            && let Some(next_line) = lines.next()
+        {
+            let msg = next_line.trim();
+            if !msg.is_empty() {
+                return Some(msg.to_string());
             }
         }
     }
@@ -278,13 +784,9 @@ fn extract_panic_message(output: &str) -> Option<String> {
 fn build_reproduction_test(
     func: &ChangedFunction,
     failing_input: &str,
-    use_external_call: bool,
+    target_mode: HarnessTargetMode,
 ) -> String {
-    let call_target = if use_external_call {
-        func.qualified_path.as_str()
-    } else {
-        func.name.as_str()
-    };
+    let call_target = crate::generator::call_target_for_mode(func, target_mode);
 
     let mut bindings = Vec::new();
     let mut args = Vec::new();
@@ -303,8 +805,20 @@ fn build_reproduction_test(
                     inner.trim()
                 ));
                 args.push(format!("&{}", param.name));
+            } else if ty.starts_with("Vec<") || ty.starts_with("std::vec::Vec<") {
+                bindings.push(format!("    let {}: {} = vec!{val};", param.name, ty));
+                args.push(param.name.clone());
             } else if ty == "String" {
                 bindings.push(format!("    let {}: String = ({val}).into();", param.name));
+                args.push(param.name.clone());
+            } else if ty == "f32" || ty == "f64" {
+                let lit = match val.as_str() {
+                    "NaN" => format!("{ty}::NAN"),
+                    "inf" => format!("{ty}::INFINITY"),
+                    "-inf" => format!("{ty}::NEG_INFINITY"),
+                    _ => val.clone(),
+                };
+                bindings.push(format!("    let {}: {} = {lit};", param.name, ty));
                 args.push(param.name.clone());
             } else {
                 bindings.push(format!("    let {}: {} = {val};", param.name, ty));
@@ -312,15 +826,11 @@ fn build_reproduction_test(
             }
         }
 
-        let body = if bindings.is_empty() {
-            format!("    let _ = {call_target}();")
-        } else {
-            format!(
-                "{}\n    let _ = {call_target}({});",
-                bindings.join("\n"),
-                args.join(", ")
-            )
-        };
+        let body = format!(
+            "{}\n    let _ = {call_target}({});",
+            bindings.join("\n"),
+            args.join(", ")
+        );
 
         return format!(
             "#[test]\nfn refute_regression_{}() {{\n{body}\n}}",
@@ -329,7 +839,7 @@ fn build_reproduction_test(
     }
 
     format!(
-        "#[test]\nfn refute_regression_{}() {{\n    // Shrunk counterexample: {failing_input}\n    todo!(\"plug in shrunk counterexample for `{call_target}`\");\n}}",
+        "#[test]\n#[ignore = \"shrunk input requires manual binding\"]\nfn refute_regression_{}() {{\n    // Shrunk counterexample for `{call_target}`: {failing_input}\n    panic!(\"reproduce `{call_target}` with: {failing_input}\");\n}}",
         func.name
     )
 }
@@ -431,19 +941,19 @@ mod tests {
     fn parses_proptest_minimal_failing_input_and_panic() {
         let output = "\
 running 1 test
-thread '__refute_divide' panicked at tests/harness.rs:5:9:
+thread '__refute_demo__divide_l1' panicked at tests/harness.rs:5:9:
 attempt to divide by zero
 Test failed: attempt to divide by zero.
 minimal failing input: a = 0, b = 0
 \tsuccesses: 0
 \tlocal rejects: 0
 ";
-        let info = CrateInfo {
-            manifest_dir: PathBuf::from("/tmp/demo"),
-            package_name: "demo".to_string(),
-            has_lib: true,
-        };
-        let ce = parse_proptest_counterexample(&sample_fn(), Some(&info), output).unwrap();
+        let ce = parse_proptest_counterexample(
+            &sample_fn(),
+            HarnessTargetMode::ExternalCrate,
+            output,
+        )
+        .unwrap();
         assert_eq!(ce.failing_input, "a = 0, b = 0");
         assert_eq!(
             ce.panic_message.as_deref(),
@@ -452,5 +962,40 @@ minimal failing input: a = 0, b = 0
         assert!(ce.reproduction_test.contains("let a: i32 = 0;"));
         assert!(ce.reproduction_test.contains("let b: i32 = 0;"));
         assert!(ce.reproduction_test.contains("demo::divide(a, b);"));
+    }
+
+    #[test]
+    fn extracts_test_executables_from_cargo_json() {
+        let json = r#"{"reason":"compiler-artifact","profile":{"test":false},"executable":null}
+{"reason":"compiler-artifact","profile":{"test":true},"executable":"/tmp/target/debug/deps/harness-1234"}"#;
+        let exes = extract_test_executables(json);
+        assert_eq!(exes, vec![PathBuf::from("/tmp/target/debug/deps/harness-1234")]);
+    }
+
+    #[test]
+    fn formats_reproduction_test_for_vec_str_and_nan() {
+        let mut func = sample_fn();
+        func.params = vec![
+            FnParam {
+                name: "items".to_string(),
+                ty: "Vec<u8>".to_string(),
+            },
+            FnParam {
+                name: "label".to_string(),
+                ty: "&str".to_string(),
+            },
+            FnParam {
+                name: "ratio".to_string(),
+                ty: "f64".to_string(),
+            },
+        ];
+        let repro = build_reproduction_test(
+            &func,
+            "items = [1, 2], label = \"hi\", ratio = NaN",
+            HarnessTargetMode::ExternalCrate,
+        );
+        assert!(repro.contains("let items: Vec<u8> = vec![1, 2];"));
+        assert!(repro.contains("let label: &str = \"hi\";"));
+        assert!(repro.contains("let ratio: f64 = f64::NAN;"));
     }
 }

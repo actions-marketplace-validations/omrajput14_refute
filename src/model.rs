@@ -25,6 +25,7 @@ pub struct ChangedFunction {
     pub end_line: usize,
     pub signature: String,
     pub params: Vec<FnParam>,
+    /// Serialized return type metadata included for coding-agent `--list-only` consumers.
     pub return_type: Option<String>,
     pub source: String,
 }
@@ -132,5 +133,9 @@ impl RefuteReport {
 
     pub fn has_failures(&self) -> bool {
         self.counterexamples_found > 0
+    }
+
+    pub fn has_errors_or_timeouts(&self) -> bool {
+        self.errors > 0 || self.timed_out > 0
     }
 }
