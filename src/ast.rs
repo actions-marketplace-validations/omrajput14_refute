@@ -1,0 +1,321 @@
+use crate::model::{ChangedFunction, FnParam};
+use anyhow::{Context, Result};
+use quote::ToTokens;
+use std::collections::BTreeSet;
+use std::path::Path;
+use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
+use syn::{Attribute, FnArg, ImplItemFn, ItemFn, ItemImpl, ItemMod, Pat, ReturnType, Signature, Type, Visibility};
+
+/// Extracts all Rust functions in `source` whose line span intersects `changed_lines`.
+pub fn extract_changed_functions(
+    crate_name: Option<&str>,
+    file_path: &str,
+    source: &str,
+    changed_lines: &BTreeSet<usize>,
+) -> Result<Vec<ChangedFunction>> {
+    let syntax = syn::parse_file(source)
+        .with_context(|| format!("failed to parse Rust file `{file_path}` with `syn`"))?;
+
+    let lines: Vec<&str> = source.lines().collect();
+    let base_module_path = module_path_from_file(file_path);
+
+    let mut visitor = FnVisitor {
+        crate_name: crate_name.map(ToOwned::to_owned),
+        file_path: file_path.to_string(),
+        lines: &lines,
+        changed_lines,
+        module_path: base_module_path,
+        impl_type: None,
+        results: Vec::new(),
+    };
+    visitor.visit_file(&syntax);
+
+    Ok(visitor.results)
+}
+
+/// Derives a crate-relative module path from a file path such as `src/net/codec.rs`.
+pub fn module_path_from_file(file_path: &str) -> Vec<String> {
+    let normalized = file_path.replace('\\', "/");
+    let rel = if let Some((_, after_src)) = normalized.rsplit_once("/src/") {
+        after_src
+    } else if let Some(after_src) = normalized.strip_prefix("src/") {
+        after_src
+    } else {
+        return Vec::new();
+    };
+
+    let path = Path::new(rel);
+    let mut parts: Vec<String> = path
+        .parent()
+        .map(|p| {
+            p.components()
+                .filter_map(|c| c.as_os_str().to_str().map(ToOwned::to_owned))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        && !matches!(stem, "lib" | "main" | "mod")
+    {
+        parts.push(stem.to_string());
+    }
+
+    parts
+}
+
+struct FnVisitor<'a> {
+    crate_name: Option<String>,
+    file_path: String,
+    lines: &'a [&'a str],
+    changed_lines: &'a BTreeSet<usize>,
+    module_path: Vec<String>,
+    impl_type: Option<String>,
+    results: Vec<ChangedFunction>,
+}
+
+impl<'a> FnVisitor<'a> {
+    fn record_fn(
+        &mut self,
+        attrs: &[Attribute],
+        vis: &Visibility,
+        sig: &Signature,
+        span: proc_macro2::Span,
+    ) {
+        if has_test_attr(attrs) {
+            return;
+        }
+
+        let start_line = span.start().line;
+        let end_line = span.end().line;
+        let touches_fn = self
+            .changed_lines
+            .iter()
+            .any(|&line| line >= start_line && line <= end_line);
+        if !touches_fn {
+            return;
+        }
+
+        let name = sig.ident.to_string();
+        let mut path_segments = Vec::new();
+        if let Some(crate_name) = &self.crate_name {
+            path_segments.push(crate_name.replace('-', "_"));
+        }
+        path_segments.extend(self.module_path.iter().cloned());
+        if let Some(ty) = &self.impl_type {
+            path_segments.push(ty.clone());
+        }
+        path_segments.push(name.clone());
+
+        let qualified_path = path_segments.join("::");
+        let is_pub = matches!(vis, Visibility::Public(_));
+        let params = extract_params(sig);
+        let return_type = extract_return_type(&sig.output);
+        let signature = format_signature(vis, sig);
+        let source = slice_lines(self.lines, start_line, end_line);
+
+        self.results.push(ChangedFunction {
+            name,
+            qualified_path,
+            module_path: self.module_path.clone(),
+            impl_type: self.impl_type.clone(),
+            is_pub,
+            is_async: sig.asyncness.is_some(),
+            is_unsafe: sig.unsafety.is_some(),
+            has_generics: !sig.generics.params.is_empty(),
+            file_path: self.file_path.clone(),
+            start_line,
+            end_line,
+            signature,
+            params,
+            return_type,
+            source,
+        });
+    }
+}
+
+impl<'ast, 'a> Visit<'ast> for FnVisitor<'a> {
+    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        if has_cfg_test_attr(&node.attrs) {
+            return;
+        }
+        self.module_path.push(node.ident.to_string());
+        visit::visit_item_mod(self, node);
+        self.module_path.pop();
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
+        if has_cfg_test_attr(&node.attrs) || node.trait_.is_some() {
+            // Skip trait impls for direct call resolution in MVP; free fns & inherent impls only.
+            return;
+        }
+        let prev = self.impl_type.take();
+        self.impl_type = Some(compact_tokens(&node.self_ty));
+        visit::visit_item_impl(self, node);
+        self.impl_type = prev;
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+        self.record_fn(&node.attrs, &node.vis, &node.sig, node.span());
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast ImplItemFn) {
+        self.record_fn(&node.attrs, &node.vis, &node.sig, node.span());
+    }
+}
+
+fn has_test_attr(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("test")
+            || attr
+                .path()
+                .segments
+                .last()
+                .is_some_and(|seg| seg.ident == "test")
+    })
+}
+
+fn has_cfg_test_attr(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !attr.path().is_ident("cfg") {
+            return false;
+        }
+        attr.meta
+            .to_token_stream()
+            .to_string()
+            .replace(' ', "")
+            .contains("cfg(test)")
+    })
+}
+
+fn extract_params(sig: &Signature) -> Vec<FnParam> {
+    sig.inputs
+        .iter()
+        .enumerate()
+        .map(|(idx, arg)| match arg {
+            FnArg::Receiver(recv) => FnParam {
+                name: "self".to_string(),
+                ty: compact_tokens(recv),
+            },
+            FnArg::Typed(pat_ty) => {
+                let name = match pat_ty.pat.as_ref() {
+                    Pat::Ident(ident) => ident.ident.to_string(),
+                    _ => format!("arg{idx}"),
+                };
+                FnParam {
+                    name,
+                    ty: compact_tokens(&pat_ty.ty),
+                }
+            }
+        })
+        .collect()
+}
+
+fn extract_return_type(output: &ReturnType) -> Option<String> {
+    match output {
+        ReturnType::Default => None,
+        ReturnType::Type(_, ty) => Some(compact_tokens(ty)),
+    }
+}
+
+fn format_signature(vis: &Visibility, sig: &Signature) -> String {
+    let vis_str = compact_tokens(vis);
+    let sig_str = compact_tokens(sig);
+    if vis_str.is_empty() {
+        sig_str
+    } else {
+        format!("{vis_str} {sig_str}")
+    }
+}
+
+fn compact_tokens<T: ToTokens>(node: &T) -> String {
+    let raw = node.to_token_stream().to_string();
+    // Clean up common token spacing artifacts for readable signatures/types.
+    raw.replace(" :: ", "::")
+        .replace(" ,", ",")
+        .replace("( ", "(")
+        .replace(" )", ")")
+        .replace(" < ", "<")
+        .replace(" >", ">")
+        .replace(" : ", ": ")
+        .replace("& ", "&")
+        .replace(" ;", ";")
+        .replace(" -> ", " -> ")
+        .trim()
+        .to_string()
+}
+
+fn slice_lines(lines: &[&str], start_line: usize, end_line: usize) -> String {
+    if start_line == 0 || lines.is_empty() {
+        return String::new();
+    }
+    let start_idx = start_line.saturating_sub(1).min(lines.len());
+    let end_idx = end_line.min(lines.len());
+    if start_idx >= end_idx {
+        return String::new();
+    }
+    lines[start_idx..end_idx].join("\n")
+}
+
+#[allow(dead_code)]
+fn _is_reference_type(ty: &Type) -> bool {
+    matches!(ty, Type::Reference(_))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_only_functions_overlapping_changed_lines() {
+        let src = r#"
+pub fn untouched(x: i32) -> i32 {
+    x + 1
+}
+
+pub mod math {
+    pub fn divide(a: i32, b: i32) -> i32 {
+        a / b
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn it_works() {
+        assert_eq!(1, 1);
+    }
+}
+"#;
+        let changed = BTreeSet::from([8usize, 15usize]);
+        let funcs =
+            extract_changed_functions(Some("demo-crate"), "src/lib.rs", src, &changed).unwrap();
+
+        assert_eq!(funcs.len(), 1);
+        let f = &funcs[0];
+        assert_eq!(f.name, "divide");
+        assert_eq!(f.qualified_path, "demo_crate::math::divide");
+        assert_eq!(f.module_path, vec!["math"]);
+        assert!(f.is_pub);
+        assert_eq!(f.params.len(), 2);
+        assert_eq!(f.params[0].name, "a");
+        assert_eq!(f.params[0].ty, "i32");
+        assert_eq!(f.return_type.as_deref(), Some("i32"));
+    }
+
+    #[test]
+    fn derives_module_path_from_file_layout() {
+        assert_eq!(module_path_from_file("src/lib.rs"), Vec::<String>::new());
+        assert_eq!(module_path_from_file("src/main.rs"), Vec::<String>::new());
+        assert_eq!(module_path_from_file("src/math.rs"), vec!["math"]);
+        assert_eq!(
+            module_path_from_file("crates/core/src/net/codec.rs"),
+            vec!["net", "codec"]
+        );
+        assert_eq!(
+            module_path_from_file("src/net/mod.rs"),
+            vec!["net"]
+        );
+    }
+}

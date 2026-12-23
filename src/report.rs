@@ -1,0 +1,124 @@
+use crate::model::{RefuteReport, VerificationStatus};
+use anyhow::Result;
+
+pub fn to_json_pretty(report: &RefuteReport) -> Result<String> {
+    Ok(serde_json::to_string_pretty(report)?)
+}
+
+pub fn to_text_summary(report: &RefuteReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "refute summary: {} changed function(s) — {} counterexample(s), {} passed (bounded), {} timed out, {} skipped, {} error(s)\n",
+        report.total_changed_functions,
+        report.counterexamples_found,
+        report.passed_bounded,
+        report.timed_out,
+        report.skipped,
+        report.errors,
+    ));
+    out.push_str(&format!("Note: {}\n", report.disclaimer));
+
+    for item in &report.results {
+        let label = match item.status {
+            VerificationStatus::CounterexampleFound => "COUNTEREXAMPLE",
+            VerificationStatus::PassedBounded => "PASS (bounded)",
+            VerificationStatus::TimedOut => "TIMEOUT",
+            VerificationStatus::Skipped => "SKIPPED",
+            VerificationStatus::Error => "ERROR",
+        };
+
+        out.push_str(&format!(
+            "\n[{label}] {} ({}:{}-{}) [{}ms]\n",
+            item.function.qualified_path,
+            item.function.file_path,
+            item.function.start_line,
+            item.function.end_line,
+            item.duration_ms
+        ));
+
+        if let Some(ce) = &item.counterexample {
+            out.push_str(&format!("  failing input: {}\n", ce.failing_input));
+            if let Some(panic_msg) = &ce.panic_message {
+                out.push_str(&format!("  panic: {panic_msg}\n"));
+            }
+            out.push_str("  reproduction test:\n");
+            for line in ce.reproduction_test.lines() {
+                out.push_str(&format!("    {line}\n"));
+            }
+        } else if let Some(msg) = &item.message {
+            out.push_str(&format!("  detail: {msg}\n"));
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{
+        ChangedFunction, Counterexample, FnParam, FunctionResult, GeneratedHarness, GeneratorKind,
+    };
+
+    #[test]
+    fn serializes_and_deserializes_report_with_counterexample() {
+        let func = ChangedFunction {
+            name: "divide".to_string(),
+            qualified_path: "demo::divide".to_string(),
+            module_path: vec![],
+            impl_type: None,
+            is_pub: true,
+            is_async: false,
+            is_unsafe: false,
+            has_generics: false,
+            file_path: "src/lib.rs".to_string(),
+            start_line: 1,
+            end_line: 3,
+            signature: "pub fn divide(a: i32, b: i32) -> i32".to_string(),
+            params: vec![
+                FnParam {
+                    name: "a".to_string(),
+                    ty: "i32".to_string(),
+                },
+                FnParam {
+                    name: "b".to_string(),
+                    ty: "i32".to_string(),
+                },
+            ],
+            return_type: Some("i32".to_string()),
+            source: "pub fn divide(a: i32, b: i32) -> i32 { a / b }".to_string(),
+        };
+
+        let result = FunctionResult {
+            function: func,
+            status: VerificationStatus::CounterexampleFound,
+            harness: Some(GeneratedHarness {
+                function_name: "divide".to_string(),
+                test_name: "__refute_divide".to_string(),
+                generator: GeneratorKind::Template,
+                code: "proptest! {}".to_string(),
+                notes: vec![],
+            }),
+            counterexample: Some(Counterexample {
+                failing_input: "a = 0, b = 0".to_string(),
+                panic_message: Some("attempt to divide by zero".to_string()),
+                reproduction_test: "#[test]\nfn refute_regression_divide() {}".to_string(),
+            }),
+            duration_ms: 420,
+            message: None,
+        };
+
+        let report = RefuteReport::from_results(Some("main".into()), Some("HEAD".into()), vec![result]);
+        assert!(report.has_failures());
+        assert_eq!(report.counterexamples_found, 1);
+
+        let json = to_json_pretty(&report).unwrap();
+        let roundtrip: RefuteReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, report);
+
+        let text = to_text_summary(&report);
+        assert!(text.contains("[COUNTEREXAMPLE] demo::divide"));
+        assert!(text.contains("failing input: a = 0, b = 0"));
+        assert!(text.contains("attempt to divide by zero"));
+    }
+}
