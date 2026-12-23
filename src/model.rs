@@ -30,11 +30,29 @@ pub struct ChangedFunction {
     pub source: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationBackend {
+    #[default]
+    Proptest,
+    Kani,
+}
+
+impl VerificationBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VerificationBackend::Proptest => "proptest",
+            VerificationBackend::Kani => "kani",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GeneratorKind {
     Llm { provider: String, model: String },
     Template,
+    Kani,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +63,15 @@ pub struct GeneratedHarness {
     pub code: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+}
+
+impl GeneratedHarness {
+    pub fn backend(&self) -> VerificationBackend {
+        match self.generator {
+            GeneratorKind::Kani => VerificationBackend::Kani,
+            GeneratorKind::Llm { .. } | GeneratorKind::Template => VerificationBackend::Proptest,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +95,8 @@ pub struct Counterexample {
 pub struct FunctionResult {
     pub function: ChangedFunction,
     pub status: VerificationStatus,
+    #[serde(default)]
+    pub backend: VerificationBackend,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub harness: Option<GeneratedHarness>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -71,21 +71,20 @@ pub fn parse_unified_diff(diff: &str) -> Vec<FileDiff> {
         *had_add = false;
     };
 
-    let flush_file = |files: &mut Vec<FileDiff>,
-                      path: &mut Option<String>,
-                      lines: &mut BTreeSet<usize>| {
-        if let Some(p) = path.take()
-            && p.ends_with(".rs")
-            && !lines.is_empty()
-        {
-            files.push(FileDiff {
-                path: p,
-                changed_lines: std::mem::take(lines),
-            });
-        } else {
-            lines.clear();
-        }
-    };
+    let flush_file =
+        |files: &mut Vec<FileDiff>, path: &mut Option<String>, lines: &mut BTreeSet<usize>| {
+            if let Some(p) = path.take()
+                && p.ends_with(".rs")
+                && !lines.is_empty()
+            {
+                files.push(FileDiff {
+                    path: p,
+                    changed_lines: std::mem::take(lines),
+                });
+            } else {
+                lines.clear();
+            }
+        };
 
     for line in diff.lines() {
         if line.starts_with("diff --git ") {
@@ -169,9 +168,7 @@ fn parse_hunk_new_start(header: &str) -> Option<usize> {
     // Format: @@ -old[,count] +new[,count] @@ ...
     let plus_idx = header.find('+')?;
     let after_plus = &header[plus_idx + 1..];
-    let end_idx = after_plus
-        .find([',', ' '])
-        .unwrap_or(after_plus.len());
+    let end_idx = after_plus.find([',', ' ']).unwrap_or(after_plus.len());
     after_plus[..end_idx].parse::<usize>().ok()
 }
 

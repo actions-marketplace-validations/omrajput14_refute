@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -15,9 +18,29 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+
+      - name: Validate action.yml and workflow YAML
+        run: |
+          ruby -ryaml -e '
+            action = YAML.load_file("action.yml")
+            raise "missing name" unless action["name"].is_a?(String) && !action["name"].empty?
+            desc = action["description"].to_s
+            raise "description empty or >125 chars (#{desc.length})" if desc.empty? || desc.length > 125
+            branding = action["branding"] || {}
+            raise "missing branding.icon or branding.color" if branding["icon"].to_s.empty? || branding["color"].to_s.empty?
+            raise "runs.using must be composite" unless action.dig("runs", "using") == "composite"
+            Dir.glob(".github/workflows/*.{yml,yaml}").sort.each do |wf|
+              YAML.load_file(wf)
+              puts "Validated #{wf}"
+            end
+            puts "Validated action.yml (description length: #{desc.length})"
+          '
+
+      - name: Format check
+        run: cargo fmt --check
 
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings

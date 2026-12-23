@@ -1,4 +1,5 @@
-use refute::model::{RefuteReport, VerificationStatus};
+use refute::kani::is_kani_available;
+use refute::model::{RefuteReport, VerificationBackend, VerificationStatus};
 use std::fs;
 use std::process::Command;
 
@@ -221,5 +222,190 @@ pub fn add_saturating(a: i32, b: i32) -> i32 {
             .find(|r| r.function.qualified_path == expected_pass)
             .unwrap_or_else(|| panic!("missing result for {expected_pass}"));
         assert_eq!(res.status, VerificationStatus::PassedBounded);
+    }
+}
+
+#[test]
+fn end_to_end_covers_impl_methods_generics_and_kani_flag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"sample_target\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        r#"
+#[derive(Default)]
+pub struct Divider {
+    pub bias: i32,
+}
+
+impl Divider {
+    pub fn checked_ratio(a: i32, b: i32) -> i32 {
+        if b == 0 { 0 } else { a.saturating_div(b) }
+    }
+
+    pub fn div_self(&self, x: i32) -> i32 {
+        let denom = self.bias.saturating_add(x);
+        if denom == 0 { 0 } else { 10 / denom }
+    }
+}
+
+pub fn pick_first<T: Clone>(items: &[T]) -> Option<T> {
+    items.first().cloned()
+}
+
+pub fn safe_saturating(a: i32, b: i32) -> i32 {
+    a.saturating_add(b)
+}
+"#,
+    )
+    .unwrap();
+
+    git(repo, &["init"]);
+    git(repo, &["config", "user.email", "test@example.com"]);
+    git(repo, &["config", "user.name", "Refute Test"]);
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+
+    fs::write(
+        repo.join("src/lib.rs"),
+        r#"
+#[derive(Default)]
+pub struct Divider {
+    pub bias: i32,
+}
+
+impl Divider {
+    pub fn checked_ratio(a: i32, b: i32) -> i32 {
+        a / b
+    }
+
+    pub fn div_self(&self, x: i32) -> i32 {
+        10 / (self.bias + x)
+    }
+}
+
+pub fn pick_first<T: Clone>(items: &[T]) -> Option<T> {
+    Some(items[items.len()].clone())
+}
+
+pub fn safe_saturating(a: i32, b: i32) -> i32 {
+    a.saturating_add(b).saturating_add(1)
+}
+"#,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_refute");
+    let target_cache = repo.join("target-cache");
+    let md_out = repo.join("refute-kani.md");
+    let output = Command::new(bin)
+        .args([
+            "--repo",
+            repo.to_str().unwrap(),
+            "--offline",
+            "--kani",
+            "--format",
+            "json",
+            "--markdown-out",
+            md_out.to_str().unwrap(),
+            "--cases",
+            "64",
+            "--timeout",
+            "60",
+            "--build-timeout",
+            "180",
+            "--target-dir",
+            target_cache.to_str().unwrap(),
+        ])
+        .output()
+        .expect("refute binary should execute");
+
+    let md_content = fs::read_to_string(&md_out).expect("markdown comment file should be written");
+    assert!(md_content.contains("<!-- refute-pr-comment -->"));
+    assert!(md_content.contains("[`proptest`]"));
+    assert!(md_content.contains("[`kani`]"));
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "expected exit code 1;\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let report: RefuteReport = serde_json::from_slice(&output.stdout).expect("valid JSON report");
+    assert_eq!(report.total_changed_functions, 8);
+    assert_eq!(report.errors, 0);
+
+    for expected_ce in [
+        "sample_target::Divider::checked_ratio",
+        "sample_target::Divider::div_self",
+        "sample_target::pick_first",
+    ] {
+        let res = report
+            .results
+            .iter()
+            .find(|r| {
+                r.function.qualified_path == expected_ce
+                    && r.backend == VerificationBackend::Proptest
+            })
+            .unwrap_or_else(|| panic!("missing proptest result for {expected_ce}"));
+        assert_eq!(
+            res.status,
+            VerificationStatus::CounterexampleFound,
+            "expected counterexample for {expected_ce}: {res:?}"
+        );
+    }
+
+    let proptest_pass = report
+        .results
+        .iter()
+        .find(|r| {
+            r.function.qualified_path == "sample_target::safe_saturating"
+                && r.backend == VerificationBackend::Proptest
+        })
+        .expect("missing proptest result for safe_saturating");
+    assert_eq!(proptest_pass.status, VerificationStatus::PassedBounded);
+
+    for skipped_kani in [
+        "sample_target::Divider::checked_ratio",
+        "sample_target::Divider::div_self",
+        "sample_target::pick_first",
+    ] {
+        let res = report
+            .results
+            .iter()
+            .find(|r| {
+                r.function.qualified_path == skipped_kani && r.backend == VerificationBackend::Kani
+            })
+            .unwrap_or_else(|| panic!("missing kani result for {skipped_kani}"));
+        assert_eq!(res.status, VerificationStatus::Skipped);
+    }
+
+    let kani_safe = report
+        .results
+        .iter()
+        .find(|r| {
+            r.function.qualified_path == "sample_target::safe_saturating"
+                && r.backend == VerificationBackend::Kani
+        })
+        .expect("missing kani result for safe_saturating");
+    if is_kani_available() {
+        assert!(matches!(
+            kani_safe.status,
+            VerificationStatus::PassedBounded | VerificationStatus::CounterexampleFound
+        ));
+    } else {
+        assert_eq!(kani_safe.status, VerificationStatus::Skipped);
+        assert_eq!(
+            kani_safe.message.as_deref(),
+            Some("cargo-kani is not installed; skipping Kani pass")
+        );
     }
 }

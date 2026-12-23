@@ -1,6 +1,7 @@
 use crate::generator::HarnessTargetMode;
 use crate::model::{
-    ChangedFunction, Counterexample, FunctionResult, GeneratedHarness, VerificationStatus,
+    ChangedFunction, Counterexample, FnParam, FunctionResult, GeneratedHarness,
+    VerificationBackend, VerificationStatus,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -86,7 +87,13 @@ pub fn discover_crate_for_file(repo_root: &Path, file_path: &str) -> Result<Opti
     };
 
     let output = Command::new("cargo")
-        .args(["metadata", "--no-deps", "--format-version", "1", "--manifest-path"])
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
         .arg(&manifest_path)
         .output()
         .context("failed to execute `cargo metadata`")?;
@@ -125,7 +132,14 @@ pub fn discover_crate_for_file(repo_root: &Path, file_path: &str) -> Result<Opti
                         kinds.iter().any(|k| {
                             matches!(
                                 k.as_str(),
-                                Some("lib" | "rlib" | "dylib" | "staticlib" | "cdylib" | "proc-macro")
+                                Some(
+                                    "lib"
+                                        | "rlib"
+                                        | "dylib"
+                                        | "staticlib"
+                                        | "cdylib"
+                                        | "proc-macro"
+                                )
                             )
                         })
                     })
@@ -159,10 +173,7 @@ pub fn discover_crate_for_file(repo_root: &Path, file_path: &str) -> Result<Opti
                         .collect()
                 })
                 .unwrap_or_default();
-            let manifest_dir = manifest_path
-                .parent()
-                .unwrap_or(repo_root)
-                .to_path_buf();
+            let manifest_dir = manifest_path.parent().unwrap_or(repo_root).to_path_buf();
 
             return Ok(Some(CrateInfo {
                 manifest_dir,
@@ -179,7 +190,10 @@ pub fn discover_crate_for_file(repo_root: &Path, file_path: &str) -> Result<Opti
 }
 
 /// Determines how a changed function should be compiled and invoked.
-pub fn select_target_mode(func: &ChangedFunction, crate_info: Option<&CrateInfo>) -> HarnessTargetMode {
+pub fn select_target_mode(
+    func: &ChangedFunction,
+    crate_info: Option<&CrateInfo>,
+) -> HarnessTargetMode {
     match crate_info {
         Some(info) if info.has_lib && func.is_pub => HarnessTargetMode::ExternalCrate,
         Some(_) => HarnessTargetMode::InCrateModule,
@@ -202,14 +216,8 @@ pub fn run_proptest_harness(
     let case_dir = scratch_root.join(&harness.test_name);
     fs::create_dir_all(&case_dir)?;
 
-    let (manifest_path, build_args) = prepare_harness_package(
-        func,
-        harness,
-        crate_info,
-        target_mode,
-        repo_root,
-        &case_dir,
-    )?;
+    let (manifest_path, build_args) =
+        prepare_harness_package(func, harness, crate_info, target_mode, repo_root, &case_dir)?;
 
     let target_dir = config
         .target_dir
@@ -244,6 +252,7 @@ pub fn run_proptest_harness(
         return Ok(FunctionResult {
             function: func.clone(),
             status: VerificationStatus::TimedOut,
+            backend: VerificationBackend::Proptest,
             harness: Some(harness.clone()),
             counterexample: None,
             duration_ms: start.elapsed().as_millis() as u64,
@@ -258,6 +267,7 @@ pub fn run_proptest_harness(
         return Ok(FunctionResult {
             function: func.clone(),
             status: VerificationStatus::Error,
+            backend: VerificationBackend::Proptest,
             harness: Some(harness.clone()),
             counterexample: None,
             duration_ms: start.elapsed().as_millis() as u64,
@@ -273,6 +283,7 @@ pub fn run_proptest_harness(
         return Ok(FunctionResult {
             function: func.clone(),
             status: VerificationStatus::Error,
+            backend: VerificationBackend::Proptest,
             harness: Some(harness.clone()),
             counterexample: None,
             duration_ms: start.elapsed().as_millis() as u64,
@@ -304,6 +315,7 @@ pub fn run_proptest_harness(
             return Ok(FunctionResult {
                 function: func.clone(),
                 status: VerificationStatus::TimedOut,
+                backend: VerificationBackend::Proptest,
                 harness: Some(harness.clone()),
                 counterexample: None,
                 duration_ms: start.elapsed().as_millis() as u64,
@@ -323,6 +335,7 @@ pub fn run_proptest_harness(
                 return Ok(FunctionResult {
                     function: func.clone(),
                     status: VerificationStatus::CounterexampleFound,
+                    backend: VerificationBackend::Proptest,
                     harness: Some(harness.clone()),
                     counterexample: Some(ce),
                     duration_ms: start.elapsed().as_millis() as u64,
@@ -333,6 +346,7 @@ pub fn run_proptest_harness(
             return Ok(FunctionResult {
                 function: func.clone(),
                 status: VerificationStatus::Error,
+                backend: VerificationBackend::Proptest,
                 harness: Some(harness.clone()),
                 counterexample: None,
                 duration_ms: start.elapsed().as_millis() as u64,
@@ -345,6 +359,7 @@ pub fn run_proptest_harness(
         return Ok(FunctionResult {
             function: func.clone(),
             status: VerificationStatus::Error,
+            backend: VerificationBackend::Proptest,
             harness: Some(harness.clone()),
             counterexample: None,
             duration_ms: start.elapsed().as_millis() as u64,
@@ -358,6 +373,7 @@ pub fn run_proptest_harness(
     Ok(FunctionResult {
         function: func.clone(),
         status: VerificationStatus::PassedBounded,
+        backend: VerificationBackend::Proptest,
         harness: Some(harness.clone()),
         counterexample: None,
         duration_ms: start.elapsed().as_millis() as u64,
@@ -378,9 +394,7 @@ fn prepare_harness_package(
             let tests_dir = case_dir.join("tests");
             fs::create_dir_all(&tests_dir)?;
 
-            let edition = crate_info
-                .map(|c| c.edition.as_str())
-                .unwrap_or("2021");
+            let edition = crate_info.map(|c| c.edition.as_str()).unwrap_or("2021");
             let mut manifest = format!(
                 "[package]\nname = \"refute-harness\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n\n[dependencies]\nproptest = \"1\"\n"
             );
@@ -434,15 +448,16 @@ fn prepare_harness_package(
 
             // Locate the target source file inside the copied crate and append #[cfg(test)].
             let abs_target = repo_root.join(&func.file_path);
-            let rel_inside_crate = abs_target
-                .strip_prefix(&info.manifest_dir)
-                .with_context(|| {
-                    format!(
-                        "file `{}` is outside crate `{}`",
-                        abs_target.display(),
-                        info.manifest_dir.display()
-                    )
-                })?;
+            let rel_inside_crate =
+                abs_target
+                    .strip_prefix(&info.manifest_dir)
+                    .with_context(|| {
+                        format!(
+                            "file `{}` is outside crate `{}`",
+                            abs_target.display(),
+                            info.manifest_dir.display()
+                        )
+                    })?;
             let copied_source_file = crate_copy.join(rel_inside_crate);
             let existing = fs::read_to_string(&copied_source_file)?;
             let injected = format!(
@@ -476,10 +491,16 @@ fn resolve_workspace_package_fields(
         return;
     };
     if pkg.get("version").is_some_and(is_workspace_inherited) {
-        pkg.insert("version".to_string(), toml::Value::String(info.version.clone()));
+        pkg.insert(
+            "version".to_string(),
+            toml::Value::String(info.version.clone()),
+        );
     }
     if pkg.get("edition").is_some_and(is_workspace_inherited) {
-        pkg.insert("edition".to_string(), toml::Value::String(info.edition.clone()));
+        pkg.insert(
+            "edition".to_string(),
+            toml::Value::String(info.edition.clone()),
+        );
     }
     let drop_keys: Vec<String> = pkg
         .iter()
@@ -513,9 +534,15 @@ fn resolve_and_absolutize_deps(
                 })
             {
                 let mut tbl = toml::map::Map::new();
-                tbl.insert("version".to_string(), toml::Value::String(resolved.req.clone()));
+                tbl.insert(
+                    "version".to_string(),
+                    toml::Value::String(resolved.req.clone()),
+                );
                 if resolved.rename.is_some() {
-                    tbl.insert("package".to_string(), toml::Value::String(resolved.name.clone()));
+                    tbl.insert(
+                        "package".to_string(),
+                        toml::Value::String(resolved.name.clone()),
+                    );
                 }
                 if let Some(path) = &resolved.path {
                     tbl.insert(
@@ -787,50 +814,42 @@ fn build_reproduction_test(
     target_mode: HarnessTargetMode,
 ) -> String {
     let call_target = crate::generator::call_target_for_mode(func, target_mode);
+    let has_receiver = crate::generator::validate_impl_context(func)
+        .ok()
+        .flatten()
+        .is_some();
+    let type_params = crate::generator::analyze_generics(func).unwrap_or_default();
+
+    let non_self_params: Vec<&FnParam> = func
+        .params
+        .iter()
+        .enumerate()
+        .filter(|(idx, p)| !(has_receiver && *idx == 0 && p.name == "self"))
+        .map(|(_, p)| p)
+        .collect();
 
     let mut bindings = Vec::new();
     let mut args = Vec::new();
     let assignments = split_top_level_assignments(failing_input);
 
-    if assignments.len() == func.params.len() && !func.params.is_empty() {
-        for (param, (_, val)) in func.params.iter().zip(assignments.iter()) {
-            let ty = param.ty.trim();
-            if ty == "&str" {
-                bindings.push(format!("    let {}: &str = {val};", param.name));
-                args.push(param.name.clone());
-            } else if let Some(inner) = ty.strip_prefix("&[").and_then(|s| s.strip_suffix(']')) {
-                bindings.push(format!(
-                    "    let {}: Vec<{}> = vec!{val};",
-                    param.name,
-                    inner.trim()
-                ));
-                args.push(format!("&{}", param.name));
-            } else if ty.starts_with("Vec<") || ty.starts_with("std::vec::Vec<") {
-                bindings.push(format!("    let {}: {} = vec!{val};", param.name, ty));
-                args.push(param.name.clone());
-            } else if ty == "String" {
-                bindings.push(format!("    let {}: String = ({val}).into();", param.name));
-                args.push(param.name.clone());
-            } else if ty == "f32" || ty == "f64" {
-                let lit = match val.as_str() {
-                    "NaN" => format!("{ty}::NAN"),
-                    "inf" => format!("{ty}::INFINITY"),
-                    "-inf" => format!("{ty}::NEG_INFINITY"),
-                    _ => val.clone(),
-                };
-                bindings.push(format!("    let {}: {} = {lit};", param.name, ty));
-                args.push(param.name.clone());
-            } else {
-                bindings.push(format!("    let {}: {} = {val};", param.name, ty));
-                args.push(param.name.clone());
-            }
+    if assignments.len() == non_self_params.len() && !non_self_params.is_empty() {
+        for (param, (_, val)) in non_self_params.iter().zip(assignments.iter()) {
+            append_repro_binding(&mut bindings, &mut args, param, val, &type_params);
         }
 
-        let body = format!(
-            "{}\n    let _ = {call_target}({});",
-            bindings.join("\n"),
-            args.join(", ")
-        );
+        let call_expr = if has_receiver
+            && let Some(type_path) = crate::generator::impl_type_for_mode(func, target_mode)
+        {
+            let turbofish = crate::generator::generic_turbofish(func);
+            bindings.push(format!(
+                "    let __self = <{type_path} as Default>::default();"
+            ));
+            format!("__self.{}{turbofish}({})", func.name, args.join(", "))
+        } else {
+            format!("{call_target}({})", args.join(", "))
+        };
+
+        let body = format!("{}\n    let _ = {call_expr};", bindings.join("\n"));
 
         return format!(
             "#[test]\nfn refute_regression_{}() {{\n{body}\n}}",
@@ -842,6 +861,66 @@ fn build_reproduction_test(
         "#[test]\n#[ignore = \"shrunk input requires manual binding\"]\nfn refute_regression_{}() {{\n    // Shrunk counterexample for `{call_target}`: {failing_input}\n    panic!(\"reproduce `{call_target}` with: {failing_input}\");\n}}",
         func.name
     )
+}
+
+fn append_repro_binding(
+    bindings: &mut Vec<String>,
+    args: &mut Vec<String>,
+    param: &FnParam,
+    val: &str,
+    type_params: &[String],
+) {
+    let parsed = syn::parse_str::<syn::Type>(param.ty.trim())
+        .ok()
+        .map(|mut t| {
+            crate::generator::substitute_type_params(&mut t, type_params);
+            t
+        });
+
+    if let Some(syn::Type::Reference(r)) = &parsed
+        && r.mutability.is_none()
+    {
+        match r.elem.as_ref() {
+            syn::Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "str") => {
+                bindings.push(format!("    let {}: &str = {val};", param.name));
+                args.push(param.name.clone());
+                return;
+            }
+            syn::Type::Slice(slice) => {
+                let inner = crate::ast::compact_tokens(&slice.elem);
+                bindings.push(format!("    let {}: Vec<{inner}> = vec!{val};", param.name));
+                args.push(format!("&{}", param.name));
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    let resolved_ty = parsed
+        .as_ref()
+        .map(crate::ast::compact_tokens)
+        .unwrap_or_else(|| param.ty.trim().to_string());
+    let ty = resolved_ty.as_str();
+
+    if ty.starts_with("Vec<") || ty.starts_with("std::vec::Vec<") {
+        bindings.push(format!("    let {}: {} = vec!{val};", param.name, ty));
+        args.push(param.name.clone());
+    } else if ty == "String" {
+        bindings.push(format!("    let {}: String = ({val}).into();", param.name));
+        args.push(param.name.clone());
+    } else if ty == "f32" || ty == "f64" {
+        let lit = match val {
+            "NaN" => format!("{ty}::NAN"),
+            "inf" => format!("{ty}::INFINITY"),
+            "-inf" => format!("{ty}::NEG_INFINITY"),
+            _ => val.to_string(),
+        };
+        bindings.push(format!("    let {}: {} = {lit};", param.name, ty));
+        args.push(param.name.clone());
+    } else {
+        bindings.push(format!("    let {}: {} = {val};", param.name, ty));
+        args.push(param.name.clone());
+    }
 }
 
 fn split_top_level_assignments(input: &str) -> Vec<(String, String)> {
@@ -906,7 +985,6 @@ fn summarize_failure(output: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::FnParam;
 
     fn sample_fn() -> ChangedFunction {
         ChangedFunction {
@@ -948,12 +1026,9 @@ minimal failing input: a = 0, b = 0
 \tsuccesses: 0
 \tlocal rejects: 0
 ";
-        let ce = parse_proptest_counterexample(
-            &sample_fn(),
-            HarnessTargetMode::ExternalCrate,
-            output,
-        )
-        .unwrap();
+        let ce =
+            parse_proptest_counterexample(&sample_fn(), HarnessTargetMode::ExternalCrate, output)
+                .unwrap();
         assert_eq!(ce.failing_input, "a = 0, b = 0");
         assert_eq!(
             ce.panic_message.as_deref(),
@@ -969,7 +1044,10 @@ minimal failing input: a = 0, b = 0
         let json = r#"{"reason":"compiler-artifact","profile":{"test":false},"executable":null}
 {"reason":"compiler-artifact","profile":{"test":true},"executable":"/tmp/target/debug/deps/harness-1234"}"#;
         let exes = extract_test_executables(json);
-        assert_eq!(exes, vec![PathBuf::from("/tmp/target/debug/deps/harness-1234")]);
+        assert_eq!(
+            exes,
+            vec![PathBuf::from("/tmp/target/debug/deps/harness-1234")]
+        );
     }
 
     #[test]
@@ -997,5 +1075,69 @@ minimal failing input: a = 0, b = 0
         assert!(repro.contains("let items: Vec<u8> = vec![1, 2];"));
         assert!(repro.contains("let label: &str = \"hi\";"));
         assert!(repro.contains("let ratio: f64 = f64::NAN;"));
+    }
+
+    #[test]
+    fn formats_reproduction_test_for_self_method_and_generics() {
+        let method = ChangedFunction {
+            name: "div_self".to_string(),
+            qualified_path: "demo::Counter::div_self".to_string(),
+            module_path: vec![],
+            impl_type: Some("Counter".to_string()),
+            is_pub: true,
+            is_async: false,
+            is_unsafe: false,
+            has_generics: false,
+            file_path: "src/lib.rs".to_string(),
+            start_line: 10,
+            end_line: 12,
+            signature: "pub fn div_self(&self, x: i32) -> i32".to_string(),
+            params: vec![
+                FnParam {
+                    name: "self".to_string(),
+                    ty: "&self".to_string(),
+                },
+                FnParam {
+                    name: "x".to_string(),
+                    ty: "i32".to_string(),
+                },
+            ],
+            return_type: Some("i32".to_string()),
+            source: "pub fn div_self(&self, x: i32) -> i32 { self.val / x }".to_string(),
+        };
+        let repro_method =
+            build_reproduction_test(&method, "x = 0", HarnessTargetMode::ExternalCrate);
+        assert!(repro_method.contains("let x: i32 = 0;"));
+        assert!(repro_method.contains("let __self = <demo::Counter as Default>::default();"));
+        assert!(repro_method.contains("let _ = __self.div_self(x);"));
+        assert!(!repro_method.contains("#[ignore"));
+        assert!(syn::parse_file(&repro_method).is_ok());
+
+        let generic_fn = ChangedFunction {
+            name: "pick_first".to_string(),
+            qualified_path: "demo::pick_first".to_string(),
+            module_path: vec![],
+            impl_type: None,
+            is_pub: true,
+            is_async: false,
+            is_unsafe: false,
+            has_generics: true,
+            file_path: "src/lib.rs".to_string(),
+            start_line: 15,
+            end_line: 17,
+            signature: "pub fn pick_first<T: Clone>(items: &[T]) -> T".to_string(),
+            params: vec![FnParam {
+                name: "items".to_string(),
+                ty: "&[T]".to_string(),
+            }],
+            return_type: Some("T".to_string()),
+            source: "pub fn pick_first<T: Clone>(items: &[T]) -> T { items[0].clone() }"
+                .to_string(),
+        };
+        let repro_generic =
+            build_reproduction_test(&generic_fn, "items = []", HarnessTargetMode::InCrateModule);
+        assert!(repro_generic.contains("let items: Vec<i32> = vec![];"));
+        assert!(repro_generic.contains("let _ = pick_first::<i32>(&items);"));
+        assert!(syn::parse_file(&repro_generic).is_ok());
     }
 }

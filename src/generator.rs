@@ -2,14 +2,16 @@ use crate::ast::module_path_from_file;
 use crate::model::{ChangedFunction, FnParam, GeneratedHarness, GeneratorKind};
 use anyhow::{Context, Result, bail};
 use proc_macro2::{TokenStream, TokenTree};
+use quote::ToTokens;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::env;
 use std::time::Duration;
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, ExprMacro, ExprUnsafe, GenericArgument, ItemFn, ItemMacro, ItemUse, Path,
-    PathArguments, Type, UseTree,
+    Attribute, ExprMacro, ExprUnsafe, FnArg, GenericArgument, GenericParam, ItemFn, ItemMacro,
+    ItemUse, Path, PathArguments, TraitBoundModifier, Type, TypeParamBound, UseTree,
+    WherePredicate,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,14 +66,16 @@ pub fn generate_harness(
             "unsafe functions are skipped by default in MVP".to_string(),
         ));
     }
-    if func.has_generics {
-        return Ok(HarnessPlan::Skip(
-            "generic functions require monomorphization hints (outside MVP scope)".to_string(),
-        ));
+    if let Err(reason) = analyze_generics(func) {
+        return Ok(HarnessPlan::Skip(reason));
     }
-    if func.impl_type.is_some() {
+    if let Err(reason) = validate_impl_context(func) {
+        return Ok(HarnessPlan::Skip(reason));
+    }
+    if target_mode == HarnessTargetMode::StandaloneInline && func.impl_type.is_some() {
         return Ok(HarnessPlan::Skip(
-            "impl methods require receiver construction (outside MVP scope)".to_string(),
+            "standalone inline mode cannot compile impl methods without their enclosing type"
+                .to_string(),
         ));
     }
     if target_mode == HarnessTargetMode::StandaloneInline
@@ -180,9 +184,15 @@ fn resolve_llm_settings_with_env(
 
     Some(ResolvedLlm {
         provider,
-        url: config.api_url.clone().unwrap_or_else(|| default_url.to_string()),
+        url: config
+            .api_url
+            .clone()
+            .unwrap_or_else(|| default_url.to_string()),
         api_key,
-        model: config.model.clone().unwrap_or_else(|| default_model.to_string()),
+        model: config
+            .model
+            .clone()
+            .unwrap_or_else(|| default_model.to_string()),
     })
 }
 
@@ -249,18 +259,323 @@ pub fn inline_module_suffix(func: &ChangedFunction) -> &[String] {
     }
 }
 
-pub fn call_target_for_mode(func: &ChangedFunction, mode: HarnessTargetMode) -> Cow<'_, str> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReceiverKind {
+    ByValue,
+    SharedRef,
+}
+
+pub(crate) fn validate_impl_context(
+    func: &ChangedFunction,
+) -> std::result::Result<Option<ReceiverKind>, String> {
+    let Some(impl_ty) = func.impl_type.as_deref() else {
+        return Ok(None);
+    };
+
+    if !is_simple_impl_type(impl_ty) {
+        return Err(format!(
+            "impl type `{impl_ty}` is not a simple Default-constructible path type"
+        ));
+    }
+
+    let Some(first) = func.params.first() else {
+        return Ok(None);
+    };
+    if first.name != "self" {
+        return Ok(None);
+    }
+
+    match syn::parse_str::<FnArg>(first.ty.trim()) {
+        Ok(FnArg::Receiver(recv)) if recv.colon_token.is_none() => {
+            if recv.reference.is_some() && recv.mutability.is_some() {
+                Err("`&mut self` methods are skipped by default".to_string())
+            } else if recv.reference.is_some() {
+                Ok(Some(ReceiverKind::SharedRef))
+            } else {
+                Ok(Some(ReceiverKind::ByValue))
+            }
+        }
+        _ => Err(format!("unsupported method receiver `{}`", first.ty)),
+    }
+}
+
+fn is_simple_impl_type(ty_str: &str) -> bool {
+    let Ok(parsed) = syn::parse_str::<Type>(ty_str.trim()) else {
+        return false;
+    };
+    let Type::Path(tp) = parsed else {
+        return false;
+    };
+    if tp.qself.is_some() || tp.path.leading_colon.is_some() || tp.path.segments.is_empty() {
+        return false;
+    }
+    if let Some(first) = tp.path.segments.first()
+        && matches!(
+            first.ident.to_string().as_str(),
+            "crate" | "super" | "self" | "Self"
+        )
+    {
+        return false;
+    }
+    tp.path
+        .segments
+        .iter()
+        .all(|seg| matches!(seg.arguments, PathArguments::None))
+}
+
+pub(crate) fn impl_type_for_mode(
+    func: &ChangedFunction,
+    mode: HarnessTargetMode,
+) -> Option<String> {
+    let ty = func.impl_type.as_deref()?;
     match mode {
-        HarnessTargetMode::ExternalCrate => Cow::Borrowed(func.qualified_path.as_str()),
+        HarnessTargetMode::ExternalCrate => {
+            let suffix = format!("::{}", func.name);
+            Some(
+                func.qualified_path
+                    .strip_suffix(&suffix)
+                    .unwrap_or(ty)
+                    .to_string(),
+            )
+        }
         HarnessTargetMode::InCrateModule => {
             let suffix = inline_module_suffix(func);
             if suffix.is_empty() {
-                Cow::Borrowed(func.name.as_str())
+                Some(ty.to_string())
             } else {
-                Cow::Owned(format!("{}::{}", suffix.join("::"), func.name))
+                Some(format!("{}::{ty}", suffix.join("::")))
             }
         }
-        HarnessTargetMode::StandaloneInline => Cow::Borrowed(func.name.as_str()),
+        HarnessTargetMode::StandaloneInline => Some(ty.to_string()),
+    }
+}
+
+pub(crate) fn analyze_generics(func: &ChangedFunction) -> std::result::Result<Vec<String>, String> {
+    if !func.has_generics {
+        return Ok(Vec::new());
+    }
+
+    let item_fn = syn::parse_str::<ItemFn>(&format!("{} {{}}", func.signature)).map_err(|e| {
+        format!(
+            "failed to parse generic signature `{}`: {e}",
+            func.signature
+        )
+    })?;
+
+    let mut type_params = Vec::new();
+    let mut lifetime_count = 0usize;
+
+    for param in &item_fn.sig.generics.params {
+        match param {
+            GenericParam::Type(tp) => {
+                for bound in &tp.bounds {
+                    if !is_supported_type_bound(bound) {
+                        return Err(format!(
+                            "generic parameter `{}` has unsupported bound `{}`",
+                            tp.ident,
+                            bound.to_token_stream()
+                        ));
+                    }
+                }
+                type_params.push(tp.ident.to_string());
+            }
+            GenericParam::Lifetime(lt) => {
+                lifetime_count += 1;
+                if lifetime_count > 1 {
+                    return Err("multi-parameter lifetimes are skipped by default".to_string());
+                }
+                if !lt.bounds.is_empty() {
+                    return Err("bounded lifetime parameters are skipped by default".to_string());
+                }
+            }
+            GenericParam::Const(cp) => {
+                return Err(format!(
+                    "const generic parameter `{}` is not supported",
+                    cp.ident
+                ));
+            }
+        }
+    }
+
+    if let Some(where_clause) = &item_fn.sig.generics.where_clause {
+        for pred in &where_clause.predicates {
+            match pred {
+                WherePredicate::Type(pred_ty) => {
+                    if pred_ty.lifetimes.is_some() {
+                        return Err(
+                            "higher-ranked lifetime bounds (`for<'a>`) are not supported"
+                                .to_string(),
+                        );
+                    }
+                    let is_known_type_param = matches!(
+                        &pred_ty.bounded_ty,
+                        Type::Path(tp)
+                            if tp.qself.is_none()
+                                && tp.path.leading_colon.is_none()
+                                && tp.path.segments.len() == 1
+                                && matches!(tp.path.segments[0].arguments, PathArguments::None)
+                                && type_params.contains(&tp.path.segments[0].ident.to_string())
+                    );
+                    if !is_known_type_param {
+                        return Err(format!(
+                            "complex `where` clause predicate `{}` is not supported",
+                            pred_ty.to_token_stream()
+                        ));
+                    }
+                    for bound in &pred_ty.bounds {
+                        if !is_supported_type_bound(bound) {
+                            return Err(format!(
+                                "unsupported `where` bound `{}`",
+                                bound.to_token_stream()
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    return Err("non-type `where` predicates are not supported".to_string());
+                }
+            }
+        }
+    }
+
+    Ok(type_params)
+}
+
+fn is_supported_type_bound(bound: &TypeParamBound) -> bool {
+    let TypeParamBound::Trait(trait_bound) = bound else {
+        return false;
+    };
+    if !matches!(trait_bound.modifier, TraitBoundModifier::None)
+        || trait_bound.lifetimes.is_some()
+        || trait_bound.path.leading_colon.is_some()
+    {
+        return false;
+    }
+    if trait_bound
+        .path
+        .segments
+        .iter()
+        .any(|s| !matches!(s.arguments, PathArguments::None))
+    {
+        return false;
+    }
+
+    let segs: Vec<String> = trait_bound
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect();
+    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+
+    matches!(
+        refs.as_slice(),
+        ["Copy"]
+            | ["std", "marker", "Copy"]
+            | ["core", "marker", "Copy"]
+            | ["Clone"]
+            | ["std", "clone", "Clone"]
+            | ["core", "clone", "Clone"]
+            | ["PartialEq"]
+            | ["std", "cmp", "PartialEq"]
+            | ["core", "cmp", "PartialEq"]
+            | ["Eq"]
+            | ["std", "cmp", "Eq"]
+            | ["core", "cmp", "Eq"]
+            | ["Ord"]
+            | ["std", "cmp", "Ord"]
+            | ["core", "cmp", "Ord"]
+            | ["PartialOrd"]
+            | ["std", "cmp", "PartialOrd"]
+            | ["core", "cmp", "PartialOrd"]
+            | ["Debug"]
+            | ["std", "fmt", "Debug"]
+            | ["core", "fmt", "Debug"]
+            | ["Default"]
+            | ["std", "default", "Default"]
+            | ["core", "default", "Default"]
+            | ["Hash"]
+            | ["std", "hash", "Hash"]
+            | ["core", "hash", "Hash"]
+    )
+}
+
+pub(crate) fn generic_turbofish(func: &ChangedFunction) -> String {
+    match analyze_generics(func) {
+        Ok(type_params) if !type_params.is_empty() => {
+            format!("::<{}>", vec!["i32"; type_params.len()].join(", "))
+        }
+        _ => String::new(),
+    }
+}
+
+pub(crate) fn substitute_type_params(ty: &mut Type, type_params: &[String]) {
+    if type_params.is_empty() {
+        return;
+    }
+    match ty {
+        Type::Path(tp) => {
+            if tp.qself.is_none()
+                && tp.path.leading_colon.is_none()
+                && tp.path.segments.len() == 1
+                && let Some(seg) = tp.path.segments.first()
+                && matches!(seg.arguments, PathArguments::None)
+                && type_params.iter().any(|p| p == &seg.ident.to_string())
+            {
+                *ty = syn::parse_str::<Type>("i32").expect("`i32` is a valid Rust type");
+                return;
+            }
+            for seg in &mut tp.path.segments {
+                if let PathArguments::AngleBracketed(ab) = &mut seg.arguments {
+                    for arg in &mut ab.args {
+                        if let GenericArgument::Type(inner_ty) = arg {
+                            substitute_type_params(inner_ty, type_params);
+                        }
+                    }
+                }
+            }
+        }
+        Type::Reference(r) => substitute_type_params(&mut r.elem, type_params),
+        Type::Slice(s) => substitute_type_params(&mut s.elem, type_params),
+        Type::Tuple(t) => {
+            for elem in &mut t.elems {
+                substitute_type_params(elem, type_params);
+            }
+        }
+        Type::Paren(p) => substitute_type_params(&mut p.elem, type_params),
+        Type::Group(g) => substitute_type_params(&mut g.elem, type_params),
+        _ => {}
+    }
+}
+
+pub fn call_target_for_mode(func: &ChangedFunction, mode: HarnessTargetMode) -> Cow<'_, str> {
+    let turbofish = generic_turbofish(func);
+    match mode {
+        HarnessTargetMode::ExternalCrate => {
+            if turbofish.is_empty() {
+                Cow::Borrowed(func.qualified_path.as_str())
+            } else {
+                Cow::Owned(format!("{}{turbofish}", func.qualified_path))
+            }
+        }
+        HarnessTargetMode::InCrateModule => {
+            let suffix = inline_module_suffix(func);
+            let mut parts: Vec<&str> = suffix.iter().map(String::as_str).collect();
+            if let Some(ty) = &func.impl_type {
+                parts.push(ty.as_str());
+            }
+            parts.push(func.name.as_str());
+            if parts.len() == 1 && turbofish.is_empty() {
+                Cow::Borrowed(func.name.as_str())
+            } else {
+                Cow::Owned(format!("{}{turbofish}", parts.join("::")))
+            }
+        }
+        HarnessTargetMode::StandaloneInline => match &func.impl_type {
+            Some(ty) => Cow::Owned(format!("{ty}::{}{turbofish}", func.name)),
+            None if turbofish.is_empty() => Cow::Borrowed(func.name.as_str()),
+            None => Cow::Owned(format!("{}{turbofish}", func.name)),
+        },
     }
 }
 
@@ -271,18 +586,60 @@ pub fn build_llm_prompt(
     cases: u32,
 ) -> String {
     let call_target = call_target_for_mode(func, target_mode);
+    let turbofish = generic_turbofish(func);
+    let receiver = validate_impl_context(func).ok().flatten();
+    let type_path = impl_type_for_mode(func, target_mode);
+
+    let call_shape = if receiver.is_some()
+        && let Some(tp) = &type_path
+    {
+        format!(
+            "let __self = <{tp} as Default>::default(); let _ = __self.{}{turbofish}(...);",
+            func.name
+        )
+    } else {
+        format!("let _ = {call_target}(...);")
+    };
 
     let context_instruction = match target_mode {
-        HarnessTargetMode::ExternalCrate => format!(
-            "Call `{call_target}` from the target crate (already in Cargo dependencies)."
-        ),
-        HarnessTargetMode::InCrateModule => format!(
-            "This test will run inside `#[cfg(test)] mod __refute_tests {{ use super::*; ... }}`; call `{call_target}` directly without redefining it."
-        ),
+        HarnessTargetMode::ExternalCrate => {
+            if receiver.is_some()
+                && let Some(tp) = &type_path
+            {
+                format!(
+                    "Instantiate `<{tp} as Default>::default()` and call `.{}{turbofish}(...)` from the target crate (already in Cargo dependencies).",
+                    func.name
+                )
+            } else {
+                format!(
+                    "Call `{call_target}` from the target crate (already in Cargo dependencies)."
+                )
+            }
+        }
+        HarnessTargetMode::InCrateModule => {
+            if receiver.is_some()
+                && let Some(tp) = &type_path
+            {
+                format!(
+                    "This test will run inside `#[cfg(test)] mod __refute_tests {{ use super::*; ... }}`; instantiate `<{tp} as Default>::default()` and call `.{}{turbofish}(...)` directly without redefining it.",
+                    func.name
+                )
+            } else {
+                format!(
+                    "This test will run inside `#[cfg(test)] mod __refute_tests {{ use super::*; ... }}`; call `{call_target}` directly without redefining it."
+                )
+            }
+        }
         HarnessTargetMode::StandaloneInline => format!(
             "Include this function definition directly in the file, then call `{call_target}`:\n```rust\n{}\n```",
             func.source
         ),
+    };
+
+    let generic_hint = if !turbofish.is_empty() {
+        format!(" Instantiate generic type parameter(s) with `i32` (`{turbofish}`).")
+    } else {
+        String::new()
     };
 
     format!(
@@ -290,10 +647,10 @@ pub fn build_llm_prompt(
          Rules:\n\
          1. Output ONLY valid Rust code (no markdown, no explanation).\n\
          2. Use `use proptest::prelude::*;`.\n\
-         3. Define `proptest! {{ #![proptest_config(ProptestConfig::with_cases({cases}))] #[test] fn {test_name}(...) {{ let _ = {call_target}(...); }} }}`.\n\
+         3. Define `proptest! {{ #![proptest_config(ProptestConfig::with_cases({cases}))] #[test] fn {test_name}(...) {{ {call_shape} }} }}`.\n\
          4. Focus strictly on panic-freedom across unconstrained/adversarial inputs (include boundary values like 0, -1, MIN/MAX, NaN, empty/large collections via `prop_oneof!`)—do NOT invent business-logic assertions.\n\
          5. Do NOT use `unsafe`, `#[should_panic]`, `catch_unwind`, or `std::fs`/`std::net`/`std::process`/`std::env`.\n\
-         6. {context_instruction}\n\n\
+         6. {context_instruction}{generic_hint}\n\n\
          Target signature:\n{}\n\nTarget source:\n{}\n",
         func.qualified_path, func.signature, func.source
     )
@@ -320,11 +677,7 @@ pub fn sanitize_llm_rust_code(
 }
 
 /// Parses LLM-generated Rust with `syn` and enforces an AST/macro safety policy.
-pub fn validate_llm_rust_ast(
-    code: &str,
-    func: &ChangedFunction,
-    test_name: &str,
-) -> Result<()> {
+pub fn validate_llm_rust_ast(code: &str, func: &ChangedFunction, test_name: &str) -> Result<()> {
     let file = syn::parse_file(code)
         .context("LLM output failed Rust syntax validation (`syn::parse_file`)")?;
 
@@ -348,7 +701,10 @@ pub fn validate_llm_rust_ast(
         bail!("LLM output did not define expected test `{test_name}`");
     }
     if !validator.found_target_call {
-        bail!("LLM output did not reference target function `{}`", func.name);
+        bail!(
+            "LLM output did not reference target function `{}`",
+            func.name
+        );
     }
 
     Ok(())
@@ -379,7 +735,13 @@ const FORBIDDEN_PATH_SEGMENTS: &[&str] = &[
 
 const FORBIDDEN_STD_SUBMODULES: &[&str] = &["fs", "process", "net", "env", "os", "ffi", "thread"];
 
-const FORBIDDEN_MACROS: &[&str] = &["include_str", "include_bytes", "include", "env", "option_env"];
+const FORBIDDEN_MACROS: &[&str] = &[
+    "include_str",
+    "include_bytes",
+    "include",
+    "env",
+    "option_env",
+];
 
 impl<'a> SafetyValidator<'a> {
     fn reject(&mut self, msg: impl Into<String>) {
@@ -581,11 +943,29 @@ pub fn generate_via_template(
     target_mode: HarnessTargetMode,
     cases: u32,
 ) -> Result<HarnessPlan> {
+    let type_params = match analyze_generics(func) {
+        Ok(params) => params,
+        Err(reason) => return Ok(HarnessPlan::Skip(reason)),
+    };
+    let receiver = match validate_impl_context(func) {
+        Ok(recv) => recv,
+        Err(reason) => return Ok(HarnessPlan::Skip(reason)),
+    };
+    if target_mode == HarnessTargetMode::StandaloneInline && func.impl_type.is_some() {
+        return Ok(HarnessPlan::Skip(
+            "standalone inline mode cannot compile impl methods without their enclosing type"
+                .to_string(),
+        ));
+    }
+
     let mut strategy_bindings = Vec::new();
     let mut call_args = Vec::new();
 
-    for param in &func.params {
-        match strategy_for_param(param) {
+    for (idx, param) in func.params.iter().enumerate() {
+        if receiver.is_some() && idx == 0 && param.name == "self" {
+            continue;
+        }
+        match strategy_for_param(param, &type_params) {
             Some(ParamBinding { strategy, arg_expr }) => {
                 strategy_bindings.push(format!("{} in {}", param.name, strategy));
                 call_args.push(arg_expr);
@@ -599,20 +979,32 @@ pub fn generate_via_template(
         }
     }
 
-    let call_target = call_target_for_mode(func, target_mode);
-
     let mut sections = vec!["use proptest::prelude::*;".to_string()];
     if target_mode == HarnessTargetMode::StandaloneInline {
         sections.push(func.source.clone());
     }
 
+    let call_body = if receiver.is_some() {
+        let type_path =
+            impl_type_for_mode(func, target_mode).context("receiver method missing impl_type")?;
+        let turbofish = generic_turbofish(func);
+        format!(
+            "let __self = <{type_path} as Default>::default();\n        let _ = __self.{}{turbofish}({});",
+            func.name,
+            call_args.join(", "),
+        )
+    } else {
+        let call_target = call_target_for_mode(func, target_mode);
+        format!("let _ = {call_target}({});", call_args.join(", "))
+    };
+
     let test_block = if strategy_bindings.is_empty() {
-        format!("#[test]\nfn {test_name}() {{\n    let _ = {call_target}();\n}}")
+        let indented = call_body.replace("\n        ", "\n    ");
+        format!("#[test]\nfn {test_name}() {{\n    {indented}\n}}")
     } else {
         format!(
-            "proptest! {{\n    #![proptest_config(ProptestConfig::with_cases({cases}))]\n    #[test]\n    fn {test_name}({bindings}) {{\n        let _ = {call_target}({args});\n    }}\n}}",
+            "proptest! {{\n    #![proptest_config(ProptestConfig::with_cases({cases}))]\n    #[test]\n    fn {test_name}({bindings}) {{\n        {call_body}\n    }}\n}}",
             bindings = strategy_bindings.join(", "),
-            args = call_args.join(", "),
         )
     };
     sections.push(test_block);
@@ -622,9 +1014,7 @@ pub fn generate_via_template(
         test_name: test_name.to_string(),
         generator: GeneratorKind::Template,
         code: sections.join("\n\n") + "\n",
-        notes: vec![
-            "Generated with deterministic panic-hunting template.".to_string(),
-        ],
+        notes: vec!["Generated with deterministic panic-hunting template.".to_string()],
     }))
 }
 
@@ -633,25 +1023,28 @@ struct ParamBinding {
     arg_expr: String,
 }
 
-fn strategy_for_param(param: &FnParam) -> Option<ParamBinding> {
-    let parsed_ty = syn::parse_str::<Type>(param.ty.trim()).ok()?;
+fn strategy_for_param(param: &FnParam, type_params: &[String]) -> Option<ParamBinding> {
+    let mut parsed_ty = syn::parse_str::<Type>(param.ty.trim()).ok()?;
+    substitute_type_params(&mut parsed_ty, type_params);
     match &parsed_ty {
-        Type::Reference(type_ref) if type_ref.mutability.is_none() => match type_ref.elem.as_ref() {
-            Type::Path(p) if last_ident_str(&p.path).as_deref() == Some("str") => {
-                Some(ParamBinding {
-                    strategy: "any::<String>()".to_string(),
-                    arg_expr: format!("&{}", param.name),
-                })
+        Type::Reference(type_ref) if type_ref.mutability.is_none() => {
+            match type_ref.elem.as_ref() {
+                Type::Path(p) if last_ident_str(&p.path).as_deref() == Some("str") => {
+                    Some(ParamBinding {
+                        strategy: "any::<String>()".to_string(),
+                        arg_expr: format!("&{}", param.name),
+                    })
+                }
+                Type::Slice(slice) => {
+                    let inner_strat = strategy_for_owned_type(&slice.elem)?;
+                    Some(ParamBinding {
+                        strategy: format!("proptest::collection::vec({inner_strat}, 0..64)"),
+                        arg_expr: format!("&{}", param.name),
+                    })
+                }
+                _ => None,
             }
-            Type::Slice(slice) => {
-                let inner_strat = strategy_for_owned_type(&slice.elem)?;
-                Some(ParamBinding {
-                    strategy: format!("proptest::collection::vec({inner_strat}, 0..64)"),
-                    arg_expr: format!("&{}", param.name),
-                })
-            }
-            _ => None,
-        },
+        }
         _ => {
             let strat = strategy_for_owned_type(&parsed_ty)?;
             Some(ParamBinding {
@@ -783,7 +1176,10 @@ mod tests {
         match plan {
             HarnessPlan::Ready(h) => {
                 assert_eq!(h.test_name, "__refute_demo__math__divide_l10_end");
-                assert!(h.code.contains("pairs in proptest::collection::vec((prop_oneof!"));
+                assert!(
+                    h.code
+                        .contains("pairs in proptest::collection::vec((prop_oneof!")
+                );
                 assert!(h.code.contains("proptest::option::of(prop_oneof!"));
                 assert!(h.code.contains("demo::math::divide(pairs, &items)"));
             }
@@ -884,10 +1280,327 @@ mod tests {
         assert_eq!(gem.provider, "gemini_openai");
         assert!(gem.url.contains("generativelanguage.googleapis.com"));
 
-        let oai =
-            resolve_llm_settings_with_env(&cfg, None, Some("oai-key".into()), Some("gem-key".into()))
-                .unwrap();
+        let oai = resolve_llm_settings_with_env(
+            &cfg,
+            None,
+            Some("oai-key".into()),
+            Some("gem-key".into()),
+        )
+        .unwrap();
         assert_eq!(oai.provider, "openai_compatible");
         assert_eq!(oai.api_key, "oai-key");
+    }
+
+    #[test]
+    fn generates_harness_for_impl_associated_fn_and_self_methods() {
+        let assoc = ChangedFunction {
+            name: "new".to_string(),
+            qualified_path: "demo::math::Counter::new".to_string(),
+            module_path: vec!["math".to_string()],
+            impl_type: Some("Counter".to_string()),
+            is_pub: true,
+            is_async: false,
+            is_unsafe: false,
+            has_generics: false,
+            file_path: "src/math.rs".to_string(),
+            start_line: 10,
+            end_line: 12,
+            signature: "pub fn new(initial: i32) -> Self".to_string(),
+            params: vec![FnParam {
+                name: "initial".to_string(),
+                ty: "i32".to_string(),
+            }],
+            return_type: Some("Self".to_string()),
+            source: "pub fn new(initial: i32) -> Self { Self { value: initial } }".to_string(),
+        };
+
+        let offline = GeneratorConfig {
+            offline: true,
+            ..Default::default()
+        };
+        match generate_harness(&assoc, HarnessTargetMode::ExternalCrate, &offline).unwrap() {
+            HarnessPlan::Ready(h) => {
+                assert!(h.code.contains("demo::math::Counter::new(initial)"));
+                assert!(!h.code.contains("Default::default"));
+            }
+            HarnessPlan::Skip(r) => panic!("unexpected skip: {r}"),
+        }
+        assert_eq!(
+            call_target_for_mode(&assoc, HarnessTargetMode::InCrateModule),
+            "Counter::new"
+        );
+
+        let method = ChangedFunction {
+            name: "add".to_string(),
+            qualified_path: "demo::math::Counter::add".to_string(),
+            module_path: vec!["math".to_string()],
+            impl_type: Some("Counter".to_string()),
+            is_pub: true,
+            is_async: false,
+            is_unsafe: false,
+            has_generics: false,
+            file_path: "src/math.rs".to_string(),
+            start_line: 15,
+            end_line: 17,
+            signature: "pub fn add(&self, delta: i32) -> i32".to_string(),
+            params: vec![
+                FnParam {
+                    name: "self".to_string(),
+                    ty: "&self".to_string(),
+                },
+                FnParam {
+                    name: "delta".to_string(),
+                    ty: "i32".to_string(),
+                },
+            ],
+            return_type: Some("i32".to_string()),
+            source: "pub fn add(&self, delta: i32) -> i32 { self.value + delta }".to_string(),
+        };
+
+        match generate_harness(&method, HarnessTargetMode::ExternalCrate, &offline).unwrap() {
+            HarnessPlan::Ready(h) => {
+                assert!(
+                    h.code
+                        .contains("let __self = <demo::math::Counter as Default>::default();")
+                );
+                assert!(h.code.contains("let _ = __self.add(delta);"));
+                assert!(syn::parse_file(&h.code).is_ok());
+            }
+            HarnessPlan::Skip(r) => panic!("unexpected skip: {r}"),
+        }
+        match generate_harness(&method, HarnessTargetMode::InCrateModule, &offline).unwrap() {
+            HarnessPlan::Ready(h) => {
+                assert!(
+                    h.code
+                        .contains("let __self = <Counter as Default>::default();")
+                );
+                assert!(h.code.contains("let _ = __self.add(delta);"));
+            }
+            HarnessPlan::Skip(r) => panic!("unexpected skip: {r}"),
+        }
+
+        let prompt = build_llm_prompt(
+            &method,
+            &sanitize_test_name(&method),
+            HarnessTargetMode::ExternalCrate,
+            256,
+        );
+        assert!(prompt.contains("<demo::math::Counter as Default>::default()"));
+        assert!(prompt.contains("__self.add(...)"));
+    }
+
+    #[test]
+    fn skips_mut_self_generic_impl_and_standalone_impl() {
+        let offline = GeneratorConfig {
+            offline: true,
+            ..Default::default()
+        };
+
+        let mut_self = ChangedFunction {
+            name: "bump".to_string(),
+            qualified_path: "demo::Counter::bump".to_string(),
+            module_path: vec![],
+            impl_type: Some("Counter".to_string()),
+            is_pub: true,
+            is_async: false,
+            is_unsafe: false,
+            has_generics: false,
+            file_path: "src/lib.rs".to_string(),
+            start_line: 1,
+            end_line: 3,
+            signature: "pub fn bump(&mut self, x: i32)".to_string(),
+            params: vec![
+                FnParam {
+                    name: "self".to_string(),
+                    ty: "&mut self".to_string(),
+                },
+                FnParam {
+                    name: "x".to_string(),
+                    ty: "i32".to_string(),
+                },
+            ],
+            return_type: None,
+            source: "pub fn bump(&mut self, x: i32) {}".to_string(),
+        };
+        assert!(matches!(
+            generate_harness(&mut_self, HarnessTargetMode::ExternalCrate, &offline).unwrap(),
+            HarnessPlan::Skip(_)
+        ));
+
+        let generic_impl = ChangedFunction {
+            name: "len".to_string(),
+            qualified_path: "demo::Wrapper<T>::len".to_string(),
+            module_path: vec![],
+            impl_type: Some("Wrapper<T>".to_string()),
+            is_pub: true,
+            is_async: false,
+            is_unsafe: false,
+            has_generics: false,
+            file_path: "src/lib.rs".to_string(),
+            start_line: 1,
+            end_line: 3,
+            signature: "pub fn len(&self) -> usize".to_string(),
+            params: vec![FnParam {
+                name: "self".to_string(),
+                ty: "&self".to_string(),
+            }],
+            return_type: Some("usize".to_string()),
+            source: "pub fn len(&self) -> usize { 0 }".to_string(),
+        };
+        assert!(matches!(
+            generate_harness(&generic_impl, HarnessTargetMode::ExternalCrate, &offline).unwrap(),
+            HarnessPlan::Skip(_)
+        ));
+
+        let by_value_self = ChangedFunction {
+            name: "into_inner".to_string(),
+            qualified_path: "demo::Counter::into_inner".to_string(),
+            module_path: vec![],
+            impl_type: Some("Counter".to_string()),
+            is_pub: true,
+            is_async: false,
+            is_unsafe: false,
+            has_generics: false,
+            file_path: "src/lib.rs".to_string(),
+            start_line: 1,
+            end_line: 3,
+            signature: "pub fn into_inner(self) -> i32".to_string(),
+            params: vec![FnParam {
+                name: "self".to_string(),
+                ty: "self".to_string(),
+            }],
+            return_type: Some("i32".to_string()),
+            source: "pub fn into_inner(self) -> i32 { self.value }".to_string(),
+        };
+        assert!(matches!(
+            generate_harness(
+                &by_value_self,
+                HarnessTargetMode::StandaloneInline,
+                &offline
+            )
+            .unwrap(),
+            HarnessPlan::Skip(_)
+        ));
+        match generate_harness(&by_value_self, HarnessTargetMode::ExternalCrate, &offline).unwrap()
+        {
+            HarnessPlan::Ready(h) => {
+                assert!(
+                    h.code
+                        .contains("let __self = <demo::Counter as Default>::default();")
+                );
+                assert!(h.code.contains("let _ = __self.into_inner();"));
+            }
+            HarnessPlan::Skip(r) => panic!("unexpected skip: {r}"),
+        }
+    }
+
+    #[test]
+    fn generates_harness_for_basic_generics_and_skips_complex_bounds() {
+        let offline = GeneratorConfig {
+            offline: true,
+            ..Default::default()
+        };
+
+        let generic_fn = ChangedFunction {
+            name: "first".to_string(),
+            qualified_path: "demo::first".to_string(),
+            module_path: vec![],
+            impl_type: None,
+            is_pub: true,
+            is_async: false,
+            is_unsafe: false,
+            has_generics: true,
+            file_path: "src/lib.rs".to_string(),
+            start_line: 1,
+            end_line: 3,
+            signature: "pub fn first<T: Clone + PartialEq>(items: &[T]) -> Option<T>".to_string(),
+            params: vec![FnParam {
+                name: "items".to_string(),
+                ty: "&[T]".to_string(),
+            }],
+            return_type: Some("Option<T>".to_string()),
+            source: "pub fn first<T: Clone + PartialEq>(items: &[T]) -> Option<T> { items.first().cloned() }".to_string(),
+        };
+
+        assert_eq!(
+            call_target_for_mode(&generic_fn, HarnessTargetMode::ExternalCrate),
+            "demo::first::<i32>"
+        );
+        match generate_harness(&generic_fn, HarnessTargetMode::ExternalCrate, &offline).unwrap() {
+            HarnessPlan::Ready(h) => {
+                assert!(h.code.contains("items in proptest::collection::vec("));
+                assert!(h.code.contains("i32::MIN"));
+                assert!(h.code.contains("demo::first::<i32>(&items)"));
+                assert!(syn::parse_file(&h.code).is_ok());
+            }
+            HarnessPlan::Skip(r) => panic!("unexpected skip: {r}"),
+        }
+
+        let where_fn = ChangedFunction {
+            name: "pair_eq".to_string(),
+            qualified_path: "demo::pair_eq".to_string(),
+            module_path: vec![],
+            impl_type: None,
+            is_pub: true,
+            is_async: false,
+            is_unsafe: false,
+            has_generics: true,
+            file_path: "src/lib.rs".to_string(),
+            start_line: 5,
+            end_line: 8,
+            signature: "pub fn pair_eq<'a, T, U>(a: &'a [T], b: U) -> bool where T: Ord + Hash, U: Copy + Debug + Default".to_string(),
+            params: vec![
+                FnParam {
+                    name: "a".to_string(),
+                    ty: "&'a [T]".to_string(),
+                },
+                FnParam {
+                    name: "b".to_string(),
+                    ty: "U".to_string(),
+                },
+            ],
+            return_type: Some("bool".to_string()),
+            source: "pub fn pair_eq<'a, T, U>(a: &'a [T], b: U) -> bool where T: Ord + Hash, U: Copy + Debug + Default { !a.is_empty() }".to_string(),
+        };
+
+        match generate_harness(&where_fn, HarnessTargetMode::InCrateModule, &offline).unwrap() {
+            HarnessPlan::Ready(h) => {
+                assert!(h.code.contains("pair_eq::<i32, i32>(&a, b)"));
+                assert!(syn::parse_file(&h.code).is_ok());
+            }
+            HarnessPlan::Skip(r) => panic!("unexpected skip: {r}"),
+        }
+
+        let complex_bound = ChangedFunction {
+            signature: "pub fn walk<I: Iterator>(iter: I)".to_string(),
+            params: vec![FnParam {
+                name: "iter".to_string(),
+                ty: "I".to_string(),
+            }],
+            ..generic_fn.clone()
+        };
+        assert!(matches!(
+            generate_harness(&complex_bound, HarnessTargetMode::ExternalCrate, &offline).unwrap(),
+            HarnessPlan::Skip(_)
+        ));
+
+        let multi_lifetime = ChangedFunction {
+            signature: "pub fn pick<'a, 'b>(a: &'a str, b: &'b str) -> &'a str".to_string(),
+            params: vec![
+                FnParam {
+                    name: "a".to_string(),
+                    ty: "&'a str".to_string(),
+                },
+                FnParam {
+                    name: "b".to_string(),
+                    ty: "&'b str".to_string(),
+                },
+            ],
+            ..generic_fn
+        };
+        assert!(matches!(
+            generate_harness(&multi_lifetime, HarnessTargetMode::ExternalCrate, &offline).unwrap(),
+            HarnessPlan::Skip(_)
+        ));
     }
 }

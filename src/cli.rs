@@ -3,7 +3,10 @@ use crate::diff::{parse_unified_diff, run_git_diff};
 use crate::generator::{
     GeneratorConfig, HarnessPlan, generate_harness, generate_via_template, sanitize_test_name,
 };
-use crate::model::{FunctionResult, GeneratorKind, RefuteReport, VerificationStatus};
+use crate::kani::{KaniPlan, generate_kani_harness, run_kani_harness};
+use crate::model::{
+    FunctionResult, GeneratorKind, RefuteReport, VerificationBackend, VerificationStatus,
+};
 use crate::report::{to_json_pretty, to_markdown_comment, to_text_summary};
 use crate::runner::{
     CrateInfo, RunConfig, discover_crate_for_file, run_proptest_harness, select_target_mode,
@@ -92,6 +95,10 @@ struct Cli {
     /// Only list changed functions without generating or running harnesses
     #[arg(long)]
     list_only: bool,
+
+    /// Also run Kani bounded model checking on eligible changed functions
+    #[arg(long)]
+    kani: bool,
 }
 
 pub fn run_cli() -> ExitCode {
@@ -187,6 +194,7 @@ fn run() -> Result<bool> {
                 results.push(FunctionResult {
                     function: func,
                     status: VerificationStatus::Skipped,
+                    backend: VerificationBackend::Proptest,
                     harness: None,
                     counterexample: None,
                     duration_ms: 0,
@@ -214,12 +222,9 @@ fn run() -> Result<bool> {
                         && matches!(harness.generator, GeneratorKind::Llm { .. })
                     {
                         let test_name = sanitize_test_name(&func);
-                        if let Ok(HarnessPlan::Ready(mut fallback)) = generate_via_template(
-                            &func,
-                            &test_name,
-                            target_mode,
-                            gen_config.cases,
-                        ) {
+                        if let Ok(HarnessPlan::Ready(mut fallback)) =
+                            generate_via_template(&func, &test_name, target_mode, gen_config.cases)
+                        {
                             let llm_err = res.message.clone().unwrap_or_default();
                             fallback.notes.push(format!(
                                 "LLM harness failed execution/build ({llm_err}); fell back to template."
@@ -241,8 +246,9 @@ fn run() -> Result<bool> {
                 }
                 Ok(HarnessPlan::Skip(reason)) => {
                     results.push(FunctionResult {
-                        function: func,
+                        function: func.clone(),
                         status: VerificationStatus::Skipped,
+                        backend: VerificationBackend::Proptest,
                         harness: None,
                         counterexample: None,
                         duration_ms: 0,
@@ -251,13 +257,42 @@ fn run() -> Result<bool> {
                 }
                 Err(err) => {
                     results.push(FunctionResult {
-                        function: func,
+                        function: func.clone(),
                         status: VerificationStatus::Error,
+                        backend: VerificationBackend::Proptest,
                         harness: None,
                         counterexample: None,
                         duration_ms: 0,
                         message: Some(format!("harness generation failed: {err:#}")),
                     });
+                }
+            }
+
+            if cli.kani {
+                match generate_kani_harness(&func, target_mode) {
+                    KaniPlan::Ready(kani_harness) => {
+                        let kani_res = run_kani_harness(
+                            &func,
+                            &kani_harness,
+                            crate_info.as_ref(),
+                            target_mode,
+                            &repo_root,
+                            scratch.path(),
+                            &run_config,
+                        )?;
+                        results.push(kani_res);
+                    }
+                    KaniPlan::Skip(reason) => {
+                        results.push(FunctionResult {
+                            function: func,
+                            status: VerificationStatus::Skipped,
+                            backend: VerificationBackend::Kani,
+                            harness: None,
+                            counterexample: None,
+                            duration_ms: 0,
+                            message: Some(reason),
+                        });
+                    }
                 }
             }
         }

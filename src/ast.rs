@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
-use syn::{Attribute, FnArg, ImplItemFn, ItemFn, ItemImpl, ItemMod, Pat, ReturnType, Signature, Visibility};
+use syn::{
+    Attribute, FnArg, ImplItemFn, ItemFn, ItemImpl, ItemMod, Pat, ReturnType, Signature, Visibility,
+};
 
 /// Extracts all Rust functions in `source` whose line span intersects `changed_lines`.
 pub fn extract_changed_functions(
@@ -85,7 +87,7 @@ impl<'a> FnVisitor<'a> {
         sig: &Signature,
         span: proc_macro2::Span,
     ) {
-        if has_test_attr(attrs) {
+        if has_test_attr(attrs) || has_cfg_test_attr(attrs) {
             return;
         }
 
@@ -237,7 +239,7 @@ fn format_signature(vis: &Visibility, sig: &Signature) -> String {
     }
 }
 
-fn compact_tokens<T: ToTokens>(node: &T) -> String {
+pub(crate) fn compact_tokens<T: ToTokens>(node: &T) -> String {
     let raw = node.to_token_stream().to_string();
     // Clean up common token spacing artifacts for readable signatures/types.
     raw.replace(" :: ", "::")
@@ -315,10 +317,7 @@ mod tests {
             module_path_from_file("crates/core/src/net/codec.rs"),
             vec!["net", "codec"]
         );
-        assert_eq!(
-            module_path_from_file("src/net/mod.rs"),
-            vec!["net"]
-        );
+        assert_eq!(module_path_from_file("src/net/mod.rs"), vec!["net"]);
     }
 
     #[test]
@@ -334,5 +333,74 @@ mod internal {
         let funcs = extract_changed_functions(Some("demo"), "src/lib.rs", src, &changed).unwrap();
         assert_eq!(funcs.len(), 1);
         assert!(!funcs[0].is_pub);
+    }
+
+    #[test]
+    fn extracts_inherent_impl_associated_fns_and_methods_and_skips_trait_impls() {
+        let src = r#"
+pub struct Counter {
+    pub value: i32,
+}
+
+impl Counter {
+    pub fn new(value: i32) -> Self {
+        Self { value }
+    }
+
+    pub fn add(&self, delta: i32) -> i32 {
+        self.value + delta
+    }
+
+    pub fn bump(&mut self, delta: i32) {
+        self.value += delta;
+    }
+}
+
+impl Default for Counter {
+    fn default() -> Self {
+        Self { value: 0 }
+    }
+}
+"#;
+        let changed = BTreeSet::from([7usize, 11usize, 15usize, 21usize]);
+        let funcs = extract_changed_functions(Some("demo"), "src/lib.rs", src, &changed).unwrap();
+
+        assert_eq!(funcs.len(), 3);
+        assert_eq!(funcs[0].name, "new");
+        assert_eq!(funcs[0].qualified_path, "demo::Counter::new");
+        assert_eq!(funcs[0].impl_type.as_deref(), Some("Counter"));
+        assert_eq!(funcs[0].params.len(), 1);
+        assert_eq!(funcs[0].params[0].name, "value");
+
+        assert_eq!(funcs[1].name, "add");
+        assert_eq!(funcs[1].qualified_path, "demo::Counter::add");
+        assert_eq!(funcs[1].impl_type.as_deref(), Some("Counter"));
+        assert_eq!(funcs[1].params[0].name, "self");
+        assert_eq!(funcs[1].params[0].ty, "&self");
+        assert_eq!(funcs[1].params[1].name, "delta");
+
+        assert_eq!(funcs[2].name, "bump");
+        assert_eq!(funcs[2].params[0].ty, "&mut self");
+    }
+
+    #[test]
+    fn extracts_generic_functions_with_signature_and_params() {
+        let src = r#"
+pub fn first<T: Clone>(items: &[T]) -> Option<T> {
+    items.first().cloned()
+}
+"#;
+        let changed = BTreeSet::from([3usize]);
+        let funcs = extract_changed_functions(Some("demo"), "src/lib.rs", src, &changed).unwrap();
+
+        assert_eq!(funcs.len(), 1);
+        let f = &funcs[0];
+        assert!(f.has_generics);
+        assert_eq!(f.qualified_path, "demo::first");
+        assert_eq!(f.params.len(), 1);
+        assert_eq!(f.params[0].name, "items");
+        assert_eq!(f.params[0].ty, "&[T]");
+        assert_eq!(f.return_type.as_deref(), Some("Option<T>"));
+        assert!(f.signature.contains("<T: Clone>"));
     }
 }

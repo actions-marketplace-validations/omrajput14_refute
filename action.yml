@@ -10,7 +10,7 @@ inputs:
     required: false
     default: "."
   base-ref:
-    description: "Base git ref to diff from (defaults to origin/<PR base> on pull_request, or HEAD~1)"
+    description: "Base git ref to diff from (defaults to origin/<PR base> on pull_request, event before SHA on push, or HEAD~1)"
     required: false
     default: ""
   head-ref:
@@ -31,6 +31,10 @@ inputs:
     default: "256"
   offline:
     description: "Skip LLM calls and use the deterministic panic-hunting template generator"
+    required: false
+    default: "false"
+  kani:
+    description: "Also run Kani bounded model checking on eligible changed functions (requires cargo-kani; skips gracefully if unavailable)"
     required: false
     default: "false"
   llm-url:
@@ -79,11 +83,13 @@ runs:
     - name: Compute cache key for refute CLI
       id: cli-key
       shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         if command -v sha256sum >/dev/null 2>&1; then
-          LOCK_HASH=$(sha256sum "${{ github.action_path }}/Cargo.lock" | awk '{print $1}')
+          LOCK_HASH=$(sha256sum "$ACTION_PATH/Cargo.lock" | awk '{print $1}')
         else
-          LOCK_HASH=$(shasum -a 256 "${{ github.action_path }}/Cargo.lock" | awk '{print $1}')
+          LOCK_HASH=$(shasum -a 256 "$ACTION_PATH/Cargo.lock" | awk '{print $1}')
         fi
         echo "hash=$LOCK_HASH" >> "$GITHUB_OUTPUT"
 
@@ -103,12 +109,15 @@ runs:
 
     - name: Build refute CLI if not cached
       shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        RUNNER_TEMP_DIR: ${{ runner.temp }}
       run: |
-        BIN="${{ runner.temp }}/refute-cli-target/release/refute"
+        BIN="$RUNNER_TEMP_DIR/refute-cli-target/release/refute"
         if [ ! -x "$BIN" ]; then
           cargo build --release \
-            --manifest-path "${{ github.action_path }}/Cargo.toml" \
-            --target-dir "${{ runner.temp }}/refute-cli-target" \
+            --manifest-path "$ACTION_PATH/Cargo.toml" \
+            --target-dir "$RUNNER_TEMP_DIR/refute-cli-target" \
             --bin refute
         fi
 
@@ -116,6 +125,7 @@ runs:
       id: run-refute
       shell: bash
       env:
+        RUNNER_TEMP_DIR: ${{ runner.temp }}
         INPUT_BASE_REF: ${{ inputs.base-ref }}
         INPUT_HEAD_REF: ${{ inputs.head-ref }}
         INPUT_REPO: ${{ inputs.repo }}
@@ -123,113 +133,251 @@ runs:
         INPUT_BUILD_TIMEOUT: ${{ inputs.build-timeout }}
         INPUT_CASES: ${{ inputs.cases }}
         INPUT_OFFLINE: ${{ inputs.offline }}
+        INPUT_KANI: ${{ inputs.kani }}
         INPUT_LLM_URL: ${{ inputs.llm-url }}
         INPUT_LLM_MODEL: ${{ inputs.llm-model }}
         INPUT_LLM_API_KEY: ${{ inputs.llm-api-key }}
         INPUT_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
         GH_BASE_REF: ${{ github.base_ref }}
+        GH_EVENT_BEFORE: ${{ github.event.before }}
       run: |
-        BIN="${{ runner.temp }}/refute-cli-target/release/refute"
-        REPORT_JSON="${{ runner.temp }}/refute-report.json"
-        COMMENT_MD="${{ runner.temp }}/refute-comment.md"
+        BIN="$RUNNER_TEMP_DIR/refute-cli-target/release/refute"
+        REPORT_JSON="$RUNNER_TEMP_DIR/refute-report.json"
+        COMMENT_MD="$RUNNER_TEMP_DIR/refute-comment.md"
+        STDERR_LOG="$RUNNER_TEMP_DIR/refute-stderr.log"
 
+        AUTO_BASE="false"
         BASE_REF="$INPUT_BASE_REF"
         if [ -z "$BASE_REF" ]; then
+          AUTO_BASE="true"
           if [ -n "$GH_BASE_REF" ]; then
             BASE_REF="origin/$GH_BASE_REF"
+            if ! git -C "$INPUT_REPO" rev-parse --verify --quiet "${BASE_REF}^{commit}" >/dev/null 2>&1; then
+              git -C "$INPUT_REPO" fetch --no-tags --depth=1 origin \
+                "$GH_BASE_REF:refs/remotes/origin/$GH_BASE_REF" 2>/dev/null || true
+            fi
+          elif [ -n "$GH_EVENT_BEFORE" ] && [ "$GH_EVENT_BEFORE" != "0000000000000000000000000000000000000000" ] \
+            && git -C "$INPUT_REPO" rev-parse --verify --quiet "${GH_EVENT_BEFORE}^{commit}" >/dev/null 2>&1; then
+            BASE_REF="$GH_EVENT_BEFORE"
           else
             BASE_REF="HEAD~1"
           fi
         fi
 
-        ARGS=(
-          --repo "$INPUT_REPO"
-          --base "$BASE_REF"
-          --head "$INPUT_HEAD_REF"
-          --format json
-          --markdown-out "$COMMENT_MD"
-          --timeout "$INPUT_TIMEOUT"
-          --build-timeout "$INPUT_BUILD_TIMEOUT"
-          --cases "$INPUT_CASES"
-          --target-dir "${{ runner.temp }}/refute-target-cache"
-        )
-
-        if [ "$INPUT_OFFLINE" = "true" ]; then
-          ARGS+=(--offline)
-        fi
-        if [ -n "$INPUT_LLM_URL" ]; then
-          ARGS+=(--llm-url "$INPUT_LLM_URL")
-        fi
-        if [ -n "$INPUT_LLM_MODEL" ]; then
-          ARGS+=(--llm-model "$INPUT_LLM_MODEL")
-        fi
-        if [ -n "$INPUT_LLM_API_KEY" ]; then
-          export REFUTE_API_KEY="$INPUT_LLM_API_KEY"
-        fi
-        if [ "$INPUT_FAIL_ON_ERROR" = "true" ]; then
-          ARGS+=(--fail-on-error)
+        SKIP_MISSING_DIFF="false"
+        if [ "$AUTO_BASE" = "true" ]; then
+          if ! git -C "$INPUT_REPO" rev-parse --verify --quiet "${INPUT_HEAD_REF}^{commit}" >/dev/null 2>&1 \
+            || ! git -C "$INPUT_REPO" rev-parse --verify --quiet "${BASE_REF}^{commit}" >/dev/null 2>&1; then
+            SKIP_MISSING_DIFF="true"
+          fi
         fi
 
-        set +e
-        "$BIN" "${ARGS[@]}" > "$REPORT_JSON"
-        EXIT_CODE=$?
-        set -e
+        EXIT_CODE=0
+        CE_COUNT=0
+        ERR_COUNT=0
+        REPORT_PARSED="false"
 
-        CE_COUNT=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("counterexamples_found", 0))' "$REPORT_JSON" 2>/dev/null || echo "0")
+        if [ "$SKIP_MISSING_DIFF" = "true" ]; then
+          echo "::warning::Base ref '$BASE_REF' or head ref '$INPUT_HEAD_REF' is unavailable (shallow checkout or initial commit). Skipping diff check; use 'fetch-depth: 0' in actions/checkout for full diff support."
+          node -e '
+            const fs = require("fs");
+            const [reportPath, mdPath, baseRef, headRef] = process.argv.slice(1);
+            const disclaimer = "Bounded property checks only; passing checks do not prove the absence of bugs.";
+            const report = {
+              schema_version: "0.1",
+              disclaimer,
+              base_ref: baseRef,
+              head_ref: headRef,
+              total_changed_functions: 0,
+              counterexamples_found: 0,
+              passed_bounded: 0,
+              timed_out: 0,
+              skipped: 0,
+              errors: 0,
+              results: []
+            };
+            fs.writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n");
+            const md = [
+              "<!-- refute-pr-comment -->",
+              "## `refute`: bounded checks summary",
+              "",
+              `Skipped diff check because git base ref \`${baseRef}\` or head ref \`${headRef}\` is not available locally (shallow checkout or initial commit). Use \`fetch-depth: 0\` in \`actions/checkout\` to enable full diffing.`,
+              "",
+              `*${disclaimer}*`
+            ].join("\n") + "\n";
+            fs.writeFileSync(mdPath, md);
+          ' "$REPORT_JSON" "$COMMENT_MD" "$BASE_REF" "$INPUT_HEAD_REF"
+          REPORT_PARSED="true"
+        else
+          ARGS=(
+            --repo "$INPUT_REPO"
+            --base "$BASE_REF"
+            --head "$INPUT_HEAD_REF"
+            --format json
+            --markdown-out "$COMMENT_MD"
+            --timeout "$INPUT_TIMEOUT"
+            --build-timeout "$INPUT_BUILD_TIMEOUT"
+            --cases "$INPUT_CASES"
+            --target-dir "$RUNNER_TEMP_DIR/refute-target-cache"
+          )
+
+          if [ "$INPUT_OFFLINE" = "true" ]; then
+            ARGS+=(--offline)
+          fi
+          if [ "$INPUT_KANI" = "true" ]; then
+            ARGS+=(--kani)
+          fi
+          if [ -n "$INPUT_LLM_URL" ]; then
+            ARGS+=(--llm-url "$INPUT_LLM_URL")
+          fi
+          if [ -n "$INPUT_LLM_MODEL" ]; then
+            ARGS+=(--llm-model "$INPUT_LLM_MODEL")
+          fi
+          if [ -n "$INPUT_LLM_API_KEY" ]; then
+            export REFUTE_API_KEY="$INPUT_LLM_API_KEY"
+          fi
+          if [ "$INPUT_FAIL_ON_ERROR" = "true" ]; then
+            ARGS+=(--fail-on-error)
+          fi
+
+          set +e
+          "$BIN" "${ARGS[@]}" > "$REPORT_JSON" 2> "$STDERR_LOG"
+          EXIT_CODE=$?
+          set -e
+
+          if [ -s "$STDERR_LOG" ]; then
+            cat "$STDERR_LOG" >&2
+          fi
+
+          if [ -s "$REPORT_JSON" ]; then
+            PARSED=$(node -e '
+              const fs = require("fs");
+              try {
+                const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+                const ce = Number(d.counterexamples_found || 0);
+                const err = Number(d.errors || 0) + Number(d.timed_out || 0);
+                process.stdout.write(`true ${ce} ${err}`);
+              } catch {
+                process.stdout.write("false 0 0");
+              }
+            ' "$REPORT_JSON" 2>/dev/null || echo "false 0 0")
+            read -r REPORT_PARSED CE_COUNT ERR_COUNT <<< "$PARSED"
+          fi
+        fi
+
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          if [ -s "$COMMENT_MD" ]; then
+            {
+              grep -v '^<!-- refute-pr-comment -->$' "$COMMENT_MD" || true
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "## \`refute\`: run failed (exit code $EXIT_CODE)"
+              echo ""
+              echo "Refute did not produce a Markdown report."
+              if [ -s "$STDERR_LOG" ]; then
+                echo ""
+                echo '```text'
+                tail -n 40 "$STDERR_LOG"
+                echo '```'
+              fi
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+        fi
+
         echo "report-json=$REPORT_JSON" >> "$GITHUB_OUTPUT"
         echo "comment-markdown=$COMMENT_MD" >> "$GITHUB_OUTPUT"
         echo "counterexamples-found=$CE_COUNT" >> "$GITHUB_OUTPUT"
+        echo "errors-found=$ERR_COUNT" >> "$GITHUB_OUTPUT"
+        echo "report-parsed=$REPORT_PARSED" >> "$GITHUB_OUTPUT"
         echo "exit-code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
 
     - name: Post or update PR comment
       if: inputs.post-comment == 'true' && github.event_name == 'pull_request' && always()
       uses: actions/github-script@v7
+      env:
+        COMMENT_MD_PATH: ${{ steps.run-refute.outputs.comment-markdown }}
       with:
         github-token: ${{ inputs.github-token }}
         script: |
           const fs = require('fs');
-          const mdPath = '${{ steps.run-refute.outputs.comment-markdown }}';
+          const mdPath = process.env.COMMENT_MD_PATH;
           if (!mdPath || !fs.existsSync(mdPath)) {
             core.info('No markdown comment generated.');
             return;
           }
-          const body = fs.readFileSync(mdPath, 'utf8');
+          let body = fs.readFileSync(mdPath, 'utf8').trim();
+          if (!body) {
+            core.info('Generated markdown comment is empty.');
+            return;
+          }
+
+          const maxLen = 64000;
+          if (body.length > maxLen) {
+            body = body.slice(0, maxLen) + '\n\n---\n*Comment truncated due to GitHub size limit. See the workflow job summary for full details.*\n';
+          }
+
           const marker = '<!-- refute-pr-comment -->';
           const { owner, repo } = context.repo;
           const issue_number = context.issue.number;
 
-          const comments = await github.paginate(github.rest.issues.listComments, {
-            owner,
-            repo,
-            issue_number,
-            per_page: 100,
-          });
-          const existing = comments.find((c) => c.body && c.body.includes(marker));
-          if (existing) {
-            await github.rest.issues.updateComment({
-              owner,
-              repo,
-              comment_id: existing.id,
-              body,
-            });
-          } else {
-            await github.rest.issues.createComment({
+          try {
+            const comments = await github.paginate(github.rest.issues.listComments, {
               owner,
               repo,
               issue_number,
-              body,
+              per_page: 100,
             });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body,
+              });
+            }
+          } catch (err) {
+            const status = err && (err.status || (err.response && err.response.status));
+            const message = err && err.message ? err.message : String(err);
+            if (status === 403 || message.includes('Resource not accessible by integration')) {
+              core.warning(
+                `Unable to post or update PR comment (${message}). On fork pull requests GITHUB_TOKEN is read-only (or 'pull-requests: write' permission is missing); results were written to the job step summary.`
+              );
+              return;
+            }
+            throw err;
           }
 
     - name: Enforce exit status
       shell: bash
+      env:
+        EXIT_CODE: ${{ steps.run-refute.outputs.exit-code }}
+        CE_COUNT: ${{ steps.run-refute.outputs.counterexamples-found }}
+        ERR_COUNT: ${{ steps.run-refute.outputs.errors-found }}
+        REPORT_PARSED: ${{ steps.run-refute.outputs.report-parsed }}
+        FAIL_ON_COUNTEREXAMPLE: ${{ inputs.fail-on-counterexample }}
+        FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
       run: |
-        CODE="${{ steps.run-refute.outputs.exit-code }}"
-        CE="${{ steps.run-refute.outputs.counterexamples-found }}"
-        if [ "$CODE" -eq 2 ]; then
+        if [ "${EXIT_CODE:-0}" -eq 2 ]; then
           exit 2
         fi
-        if [ "${{ inputs.fail-on-counterexample }}" != "true" ] && [ "$CODE" -eq 1 ] && [ "$CE" -gt 0 ] && [ "${{ inputs.fail-on-error }}" != "true" ]; then
-          exit 0
+        if [ "$REPORT_PARSED" != "true" ] && [ "${EXIT_CODE:-0}" -ne 0 ]; then
+          exit "$EXIT_CODE"
         fi
-        exit "$CODE"
+        if [ "$FAIL_ON_COUNTEREXAMPLE" = "true" ] && [ "${CE_COUNT:-0}" -gt 0 ]; then
+          exit 1
+        fi
+        if [ "$FAIL_ON_ERROR" = "true" ] && [ "${ERR_COUNT:-0}" -gt 0 ]; then
+          exit 1
+        fi
+        exit 0
