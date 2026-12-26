@@ -58,15 +58,18 @@ pub fn to_markdown_comment(report: &RefuteReport) -> String {
         ));
 
         if let Some(ce) = &item.counterexample {
-            out.push_str(&format!("- **Failing input:** `{}`\n", ce.failing_input));
+            out.push_str(&format!(
+                "- **Failing input:** `{}`\n",
+                ce.failing_input.replace('`', "'")
+            ));
             if let Some(panic_msg) = &ce.panic_message {
-                out.push_str(&format!("- **Panic:** `{panic_msg}`\n"));
+                out.push_str(&format!("- **Panic:** `{}`\n", panic_msg.replace('`', "'")));
             }
-            out.push_str(
-                "\n<details>\n<summary>Copy-pasteable regression test</summary>\n\n```rust\n",
-            );
-            out.push_str(&ce.reproduction_test);
-            out.push_str("\n```\n\n</details>\n\n");
+            let fence = safe_code_fence(&ce.reproduction_test);
+            out.push_str(&format!(
+                "\n<details>\n<summary>Copy-pasteable regression test</summary>\n\n{fence}rust\n{}\n{fence}\n\n</details>\n\n",
+                ce.reproduction_test
+            ));
         } else if let Some(msg) = &item.message {
             out.push_str(&format!("- **Detail:** {msg}\n\n"));
         }
@@ -74,6 +77,82 @@ pub fn to_markdown_comment(report: &RefuteReport) -> String {
 
     out.push_str(&format!("---\n*{}*\n", report.disclaimer));
     out
+}
+
+/// Returns a tilde fence longer than any tilde run inside `snippet`.
+pub fn safe_code_fence(snippet: &str) -> String {
+    let mut max_tilde_run = 0usize;
+    let mut cur = 0usize;
+    for ch in snippet.chars() {
+        if ch == '~' {
+            cur += 1;
+            max_tilde_run = max_tilde_run.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    "~".repeat(max_tilde_run.saturating_add(1).max(4))
+}
+
+/// Formats counterexamples, timeouts, and errors as GitHub Actions workflow commands.
+pub fn to_github_annotations(report: &RefuteReport) -> String {
+    let mut out = String::new();
+    for item in &report.results {
+        let level = match item.status {
+            VerificationStatus::CounterexampleFound => "error",
+            VerificationStatus::TimedOut | VerificationStatus::Error => "warning",
+            VerificationStatus::PassedBounded | VerificationStatus::Skipped => continue,
+        };
+
+        let file = escape_gh_property(&item.function.file_path);
+        let title = escape_gh_property(&format!(
+            "refute {} ({})",
+            match item.status {
+                VerificationStatus::CounterexampleFound => "counterexample",
+                VerificationStatus::TimedOut => "timeout",
+                VerificationStatus::Error => "error",
+                _ => "finding",
+            },
+            item.backend.as_str()
+        ));
+
+        let body = if let Some(ce) = &item.counterexample {
+            match &ce.panic_message {
+                Some(p) => format!(
+                    "{}: panic `{p}` on failing input `{}`",
+                    item.function.qualified_path, ce.failing_input
+                ),
+                None => format!(
+                    "{}: failing input `{}`",
+                    item.function.qualified_path, ce.failing_input
+                ),
+            }
+        } else {
+            format!(
+                "{}: {}",
+                item.function.qualified_path,
+                item.message.as_deref().unwrap_or("verification issue")
+            )
+        };
+
+        out.push_str(&format!(
+            "::{level} file={file},line={},endLine={},title={title}::{}\n",
+            item.function.start_line,
+            item.function.end_line.max(item.function.start_line),
+            escape_gh_data(&body)
+        ));
+    }
+    out
+}
+
+fn escape_gh_data(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+}
+
+fn escape_gh_property(s: &str) -> String {
+    escape_gh_data(s).replace(':', "%3A").replace(',', "%2C")
 }
 
 pub fn to_text_summary(report: &RefuteReport) -> String {
@@ -205,7 +284,14 @@ mod tests {
         assert!(md.contains("`[COUNTEREXAMPLE]` `demo::divide`"));
         assert!(md.contains("[`proptest`]"));
         assert!(md.contains("`a = 0, b = 0`"));
-        assert!(md.contains("```rust\n#[test]\nfn refute_regression_divide() {}\n```"));
+        assert!(md.contains("~~~~rust\n#[test]\nfn refute_regression_divide() {}\n~~~~"));
+
+        let ann = to_github_annotations(&report);
+        assert!(ann.starts_with(
+            "::error file=src/lib.rs,line=1,endLine=3,title=refute counterexample (proptest)::"
+        ));
+        assert!(ann.contains("demo::divide"));
+        assert!(ann.contains("a = 0, b = 0"));
     }
 
     #[test]

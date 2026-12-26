@@ -10,7 +10,7 @@ use crate::kani::{KaniPlan, generate_kani_harness, run_kani_harness};
 use crate::model::{
     FunctionResult, GeneratorKind, RefuteReport, VerificationBackend, VerificationStatus,
 };
-use crate::report::{to_json_pretty, to_markdown_comment, to_text_summary};
+use crate::report::{to_github_annotations, to_json_pretty, to_markdown_comment, to_text_summary};
 use crate::runner::{
     CrateInfo, PendingProptest, RunConfig, discover_crate_for_file, run_proptest_batch,
     run_proptest_harness, select_target_mode,
@@ -111,6 +111,10 @@ struct Cli {
     /// Also run Kani bounded model checking on eligible changed functions
     #[arg(long)]
     kani: bool,
+
+    /// Emit GitHub Actions workflow annotations (`::error` / `::warning`) to stderr
+    #[arg(long)]
+    annotations: bool,
 }
 
 pub fn run_cli() -> ExitCode {
@@ -349,6 +353,10 @@ fn run() -> Result<bool> {
         OutputFormat::Json => println!("{}", to_json_pretty(&report)?),
         OutputFormat::Text => print!("{}", to_text_summary(&report)),
         OutputFormat::Markdown => print!("{}", to_markdown_comment(&report)),
+    }
+
+    if cli.annotations {
+        eprint!("{}", to_github_annotations(&report));
     }
 
     let should_fail =

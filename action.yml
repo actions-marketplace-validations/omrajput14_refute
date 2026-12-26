@@ -219,6 +219,7 @@ runs:
             --build-timeout "$INPUT_BUILD_TIMEOUT"
             --cases "$INPUT_CASES"
             --target-dir "$RUNNER_TEMP_DIR/refute-target-cache"
+            --annotations
           )
 
           if [ "$INPUT_OFFLINE" = "true" ]; then
