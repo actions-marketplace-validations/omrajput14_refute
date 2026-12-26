@@ -1234,6 +1234,19 @@ fn append_repro_binding(
             t
         });
 
+    if let Some(syn::Type::ImplTrait(_)) = &parsed {
+        if param.ty.contains("Path") {
+            bindings.push(format!(
+                "    let {} = std::path::PathBuf::from({val});",
+                param.name
+            ));
+        } else {
+            bindings.push(format!("    let {}: String = ({val}).into();", param.name));
+        }
+        args.push(param.name.clone());
+        return;
+    }
+
     if let Some(syn::Type::Reference(r)) = &parsed
         && r.mutability.is_none()
     {
@@ -1243,13 +1256,34 @@ fn append_repro_binding(
                 args.push(param.name.clone());
                 return;
             }
+            syn::Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "Path") => {
+                bindings.push(format!(
+                    "    let {} = std::path::Path::new({val});",
+                    param.name
+                ));
+                args.push(param.name.clone());
+                return;
+            }
             syn::Type::Slice(slice) => {
                 let inner = crate::ast::compact_tokens(&slice.elem);
-                bindings.push(format!("    let {}: Vec<{inner}> = vec!{val};", param.name));
+                let normalized_inner = if inner.starts_with('&') && inner.ends_with("str") {
+                    "&str".to_string()
+                } else {
+                    inner
+                };
+                bindings.push(format!(
+                    "    let {}: Vec<{normalized_inner}> = vec!{val};",
+                    param.name
+                ));
                 args.push(format!("&{}", param.name));
                 return;
             }
-            _ => {}
+            other => {
+                let inner_ty = crate::ast::compact_tokens(other);
+                append_owned_repro_binding(bindings, &param.name, &inner_ty, val);
+                args.push(format!("&{}", param.name));
+                return;
+            }
         }
     }
 
@@ -1257,14 +1291,17 @@ fn append_repro_binding(
         .as_ref()
         .map(crate::ast::compact_tokens)
         .unwrap_or_else(|| param.ty.trim().to_string());
-    let ty = resolved_ty.as_str();
+    append_owned_repro_binding(bindings, &param.name, resolved_ty.as_str(), val);
+    args.push(param.name.clone());
+}
 
-    if ty.starts_with("Vec<") || ty.starts_with("std::vec::Vec<") {
-        bindings.push(format!("    let {}: {} = vec!{val};", param.name, ty));
-        args.push(param.name.clone());
+fn append_owned_repro_binding(bindings: &mut Vec<String>, name: &str, ty: &str, val: &str) {
+    if ty == "PathBuf" || ty == "std::path::PathBuf" {
+        bindings.push(format!("    let {name} = std::path::PathBuf::from({val});"));
+    } else if ty.starts_with("Vec<") || ty.starts_with("std::vec::Vec<") {
+        bindings.push(format!("    let {name}: {ty} = vec!{val};"));
     } else if ty == "String" {
-        bindings.push(format!("    let {}: String = ({val}).into();", param.name));
-        args.push(param.name.clone());
+        bindings.push(format!("    let {name}: String = ({val}).into();"));
     } else if ty == "f32" || ty == "f64" {
         let lit = match val {
             "NaN" => format!("{ty}::NAN"),
@@ -1272,11 +1309,15 @@ fn append_repro_binding(
             "-inf" => format!("{ty}::NEG_INFINITY"),
             _ => val.to_string(),
         };
-        bindings.push(format!("    let {}: {} = {lit};", param.name, ty));
-        args.push(param.name.clone());
+        bindings.push(format!("    let {name}: {ty} = {lit};"));
+    } else if (ty.starts_with("BTreeSet<") || ty.starts_with("HashSet<"))
+        && let Some(inner) = val.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
+    {
+        bindings.push(format!(
+            "    let {name}: std::collections::{ty} = vec![{inner}].into_iter().collect();"
+        ));
     } else {
-        bindings.push(format!("    let {}: {} = {val};", param.name, ty));
-        args.push(param.name.clone());
+        bindings.push(format!("    let {name}: {ty} = {val};"));
     }
 }
 

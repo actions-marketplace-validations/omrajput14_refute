@@ -71,6 +71,14 @@ pub fn generate_harness(
             "binary entry point `main()` is skipped".to_string(),
         ));
     }
+    if func.params.is_empty()
+        && func.impl_type.is_none()
+        && (func.source.contains("env::args") || func.source.contains("Cli::parse"))
+    {
+        return Ok(HarnessPlan::Skip(
+            "CLI entrypoint reading process argv is skipped in-process".to_string(),
+        ));
+    }
     if let Err(reason) = analyze_generics(func) {
         return Ok(HarnessPlan::Skip(reason));
     }
@@ -976,6 +984,7 @@ pub fn generate_via_template(
     }
 
     let mut strategy_bindings = Vec::new();
+    let mut prelude_lines = Vec::new();
     let mut call_args = Vec::new();
 
     for (idx, param) in func.params.iter().enumerate() {
@@ -983,8 +992,14 @@ pub fn generate_via_template(
             continue;
         }
         match strategy_for_param(param, &type_params) {
-            Some(ParamBinding { strategy, arg_expr }) => {
-                strategy_bindings.push(format!("{} in {}", param.name, strategy));
+            Some(ParamBinding {
+                proptest_var,
+                strategy,
+                prelude,
+                arg_expr,
+            }) => {
+                strategy_bindings.push(format!("{proptest_var} in {strategy}"));
+                prelude_lines.extend(prelude);
                 call_args.push(arg_expr);
             }
             None => {
@@ -1001,24 +1016,27 @@ pub fn generate_via_template(
         sections.push(func.source.clone());
     }
 
-    let call_body = if let Some(init) = receiver_init_expr(func, target_mode) {
+    let mut body_lines = prelude_lines;
+    if let Some(init) = receiver_init_expr(func, target_mode) {
         let turbofish = generic_turbofish(func);
-        format!(
-            "let __self = {init};\n        let _ = __self.{}{turbofish}({});",
+        body_lines.push(format!("let __self = {init};"));
+        body_lines.push(format!(
+            "let _ = __self.{}{turbofish}({});",
             func.name,
             call_args.join(", "),
-        )
+        ));
     } else {
         let call_target = call_target_for_mode(func, target_mode);
-        format!("let _ = {call_target}({});", call_args.join(", "))
-    };
+        body_lines.push(format!("let _ = {call_target}({});", call_args.join(", ")));
+    }
 
     let test_block = if strategy_bindings.is_empty() {
-        let indented = call_body.replace("\n        ", "\n    ");
+        let indented = body_lines.join("\n    ");
         format!("#[test]\nfn {test_name}() {{\n    {indented}\n}}")
     } else {
+        let indented = body_lines.join("\n        ");
         format!(
-            "proptest! {{\n    #![proptest_config(ProptestConfig::with_cases({cases}))]\n    #[test]\n    fn {test_name}({bindings}) {{\n        {call_body}\n    }}\n}}",
+            "proptest! {{\n    #![proptest_config(ProptestConfig::with_cases({cases}))]\n    #[test]\n    fn {test_name}({bindings}) {{\n        {indented}\n    }}\n}}",
             bindings = strategy_bindings.join(", "),
         )
     };
@@ -1034,37 +1052,171 @@ pub fn generate_via_template(
 }
 
 struct ParamBinding {
+    proptest_var: String,
     strategy: String,
+    prelude: Vec<String>,
     arg_expr: String,
+}
+
+fn safe_relative_path_strategy() -> String {
+    "prop_oneof![1 => Just(String::new()), 1 => Just(\".\".to_string()), 4 => \"[a-z0-9_]{1,10}(/[a-z0-9_]{1,10}){0,2}\"]"
+        .to_string()
+}
+
+fn is_str_ref(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Reference(r)
+            if r.mutability.is_none()
+                && matches!(r.elem.as_ref(), Type::Path(p) if last_ident_str(&p.path).as_deref() == Some("str"))
+    )
 }
 
 fn strategy_for_param(param: &FnParam, type_params: &[String]) -> Option<ParamBinding> {
     let mut parsed_ty = syn::parse_str::<Type>(param.ty.trim()).ok()?;
     substitute_type_params(&mut parsed_ty, type_params);
+    let name = &param.name;
+
+    if let Type::ImplTrait(impl_trait) = &parsed_ty {
+        for bound in &impl_trait.bounds {
+            if let TypeParamBound::Trait(tb) = bound
+                && let Some(seg) = tb.path.segments.last()
+            {
+                let ident = seg.ident.to_string();
+                if (ident == "Into" || ident == "AsRef")
+                    && let Some(arg) = single_type_arg(&seg.arguments)
+                    && let Type::Path(p) = arg
+                {
+                    let inner = last_ident_str(&p.path)?;
+                    if inner == "String" || inner == "str" {
+                        return Some(ParamBinding {
+                            proptest_var: name.clone(),
+                            strategy: "any::<String>()".to_string(),
+                            prelude: vec![],
+                            arg_expr: name.clone(),
+                        });
+                    }
+                    if inner == "Path" || inner == "PathBuf" {
+                        return Some(ParamBinding {
+                            proptest_var: format!("__raw_{name}"),
+                            strategy: safe_relative_path_strategy(),
+                            prelude: vec![format!(
+                                "let {name} = std::path::PathBuf::from(__raw_{name});"
+                            )],
+                            arg_expr: name.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
+    if let Type::Path(tp) = &parsed_ty
+        && tp.qself.is_none()
+        && let Some(last) = tp.path.segments.last()
+    {
+        let ident = last.ident.to_string();
+        if ident == "Option"
+            && let Some(inner) = single_type_arg(&last.arguments)
+            && is_str_ref(inner)
+        {
+            return Some(ParamBinding {
+                proptest_var: name.clone(),
+                strategy: "proptest::option::of(any::<String>())".to_string(),
+                prelude: vec![],
+                arg_expr: format!("{name}.as_deref()"),
+            });
+        }
+        if ident == "Vec"
+            && let Some(inner) = single_type_arg(&last.arguments)
+            && is_str_ref(inner)
+        {
+            let raw_var = format!("__raw_{name}");
+            return Some(ParamBinding {
+                proptest_var: raw_var.clone(),
+                strategy: "proptest::collection::vec(any::<String>(), 0..32)".to_string(),
+                prelude: vec![format!(
+                    "let {name}: Vec<&str> = {raw_var}.iter().map(String::as_str).collect();"
+                )],
+                arg_expr: name.clone(),
+            });
+        }
+    }
+
     match &parsed_ty {
         Type::Reference(type_ref) if type_ref.mutability.is_none() => {
             match type_ref.elem.as_ref() {
                 Type::Path(p) if last_ident_str(&p.path).as_deref() == Some("str") => {
                     Some(ParamBinding {
+                        proptest_var: name.clone(),
                         strategy: "any::<String>()".to_string(),
-                        arg_expr: format!("&{}", param.name),
+                        prelude: vec![],
+                        arg_expr: format!("&{name}"),
+                    })
+                }
+                Type::Path(p) if last_ident_str(&p.path).as_deref() == Some("Path") => {
+                    let raw_var = format!("__raw_{name}");
+                    Some(ParamBinding {
+                        proptest_var: raw_var.clone(),
+                        strategy: safe_relative_path_strategy(),
+                        prelude: vec![format!("let {name} = std::path::Path::new(&{raw_var});")],
+                        arg_expr: name.clone(),
+                    })
+                }
+                Type::Slice(slice) if is_str_ref(&slice.elem) => {
+                    let raw_var = format!("__raw_{name}");
+                    Some(ParamBinding {
+                        proptest_var: raw_var.clone(),
+                        strategy: "proptest::collection::vec(any::<String>(), 0..32)".to_string(),
+                        prelude: vec![format!(
+                            "let {name}: Vec<&str> = {raw_var}.iter().map(String::as_str).collect();"
+                        )],
+                        arg_expr: format!("&{name}"),
                     })
                 }
                 Type::Slice(slice) => {
                     let inner_strat = strategy_for_owned_type(&slice.elem)?;
                     Some(ParamBinding {
+                        proptest_var: name.clone(),
                         strategy: format!("proptest::collection::vec({inner_strat}, 0..64)"),
-                        arg_expr: format!("&{}", param.name),
+                        prelude: vec![],
+                        arg_expr: format!("&{name}"),
                     })
                 }
-                _ => None,
+                other => {
+                    let inner_strat = strategy_for_owned_type(other)?;
+                    Some(ParamBinding {
+                        proptest_var: name.clone(),
+                        strategy: inner_strat,
+                        prelude: vec![],
+                        arg_expr: format!("&{name}"),
+                    })
+                }
             }
         }
         _ => {
+            if let Type::Path(p) = &parsed_ty
+                && last_ident_str(&p.path).as_deref() == Some("PathBuf")
+                && matches!(
+                    p.path.segments.last().map(|s| &s.arguments),
+                    Some(PathArguments::None)
+                )
+            {
+                let raw_var = format!("__raw_{name}");
+                return Some(ParamBinding {
+                    proptest_var: raw_var.clone(),
+                    strategy: safe_relative_path_strategy(),
+                    prelude: vec![format!("let {name} = std::path::PathBuf::from({raw_var});")],
+                    arg_expr: name.clone(),
+                });
+            }
             let strat = strategy_for_owned_type(&parsed_ty)?;
             Some(ParamBinding {
+                proptest_var: name.clone(),
                 strategy: strat,
-                arg_expr: param.name.clone(),
+                prelude: vec![],
+                arg_expr: name.clone(),
             })
         }
     }
@@ -1081,6 +1233,12 @@ fn strategy_for_owned_type(ty: &Type) -> Option<String> {
             if ident == "String" && matches!(last.arguments, PathArguments::None) {
                 return Some("any::<String>()".to_string());
             }
+            if ident == "PathBuf" && matches!(last.arguments, PathArguments::None) {
+                return Some(format!(
+                    "({}).prop_map(std::path::PathBuf::from)",
+                    safe_relative_path_strategy()
+                ));
+            }
             if ident == "Vec"
                 && let Some(inner) = single_type_arg(&last.arguments)
             {
@@ -1093,6 +1251,64 @@ fn strategy_for_owned_type(ty: &Type) -> Option<String> {
                 let inner_strat = strategy_for_owned_type(inner)?;
                 return Some(format!("proptest::option::of({inner_strat})"));
             }
+            if ident == "Result"
+                && let Some((ok_ty, err_ty)) = two_type_args(&last.arguments)
+            {
+                let ok_strat = strategy_for_owned_type(ok_ty)?;
+                let err_strat = strategy_for_owned_type(err_ty)?;
+                return Some(format!(
+                    "prop_oneof![1 => ({ok_strat}).prop_map(Ok), 1 => ({err_strat}).prop_map(Err)]"
+                ));
+            }
+            if ident == "BTreeSet"
+                && let Some(inner) = single_type_arg(&last.arguments)
+            {
+                let inner_strat = strategy_for_owned_type(inner)?;
+                return Some(format!(
+                    "proptest::collection::btree_set({inner_strat}, 0..32)"
+                ));
+            }
+            if ident == "HashSet"
+                && let Some(inner) = single_type_arg(&last.arguments)
+            {
+                let inner_strat = strategy_for_owned_type(inner)?;
+                return Some(format!(
+                    "proptest::collection::hash_set({inner_strat}, 0..32)"
+                ));
+            }
+            if ident == "BTreeMap"
+                && let Some((k_ty, v_ty)) = two_type_args(&last.arguments)
+            {
+                let k_strat = strategy_for_owned_type(k_ty)?;
+                let v_strat = strategy_for_owned_type(v_ty)?;
+                return Some(format!(
+                    "proptest::collection::btree_map({k_strat}, {v_strat}, 0..32)"
+                ));
+            }
+            if ident == "HashMap"
+                && let Some((k_ty, v_ty)) = two_type_args(&last.arguments)
+            {
+                let k_strat = strategy_for_owned_type(k_ty)?;
+                let v_strat = strategy_for_owned_type(v_ty)?;
+                return Some(format!(
+                    "proptest::collection::hash_map({k_strat}, {v_strat}, 0..32)"
+                ));
+            }
+            None
+        }
+        Type::Array(arr) => {
+            if let syn::Expr::Lit(expr_lit) = &arr.len
+                && let syn::Lit::Int(lit_int) = &expr_lit.lit
+                && let Ok(len) = lit_int.base10_parse::<usize>()
+            {
+                if len == 0 {
+                    return Some("Just([])".to_string());
+                }
+                if len <= 16 {
+                    let inner_strat = strategy_for_owned_type(&arr.elem)?;
+                    return Some(format!("proptest::array::uniform{len}({inner_strat})"));
+                }
+            }
             None
         }
         Type::Tuple(tuple) if !tuple.elems.is_empty() && tuple.elems.len() <= 4 => {
@@ -1102,6 +1318,20 @@ fn strategy_for_owned_type(ty: &Type) -> Option<String> {
             }
             Some(format!("({})", strats.join(", ")))
         }
+        _ => None,
+    }
+}
+
+fn two_type_args(args: &PathArguments) -> Option<(&Type, &Type)> {
+    let PathArguments::AngleBracketed(ab) = args else {
+        return None;
+    };
+    if ab.args.len() != 2 {
+        return None;
+    }
+    let mut iter = ab.args.iter();
+    match (iter.next()?, iter.next()?) {
+        (GenericArgument::Type(a), GenericArgument::Type(b)) => Some((a, b)),
         _ => None,
     }
 }
@@ -1688,6 +1918,59 @@ mod tests {
             HarnessPlan::Ready(h) => {
                 assert!(h.code.contains("let __self = demo::Severity::Low;"));
                 assert!(h.code.contains("let _ = __self.score(x);"));
+            }
+            HarnessPlan::Skip(r) => panic!("unexpected skip: {r}"),
+        }
+    }
+
+    #[test]
+    fn generates_harnesses_for_paths_str_slices_sets_results_and_arrays() {
+        let offline = GeneratorConfig {
+            offline: true,
+            ..Default::default()
+        };
+        let f = sample_fn(
+            vec![
+                FnParam {
+                    name: "p".to_string(),
+                    ty: "&Path".to_string(),
+                },
+                FnParam {
+                    name: "lines".to_string(),
+                    ty: "&[&str]".to_string(),
+                },
+                FnParam {
+                    name: "opt".to_string(),
+                    ty: "Option<&str>".to_string(),
+                },
+                FnParam {
+                    name: "res".to_string(),
+                    ty: "Result<u8, bool>".to_string(),
+                },
+                FnParam {
+                    name: "set".to_string(),
+                    ty: "BTreeSet<i32>".to_string(),
+                },
+                FnParam {
+                    name: "buf".to_string(),
+                    ty: "[u8; 4]".to_string(),
+                },
+                FnParam {
+                    name: "label".to_string(),
+                    ty: "impl Into<String>".to_string(),
+                },
+            ],
+            true,
+        );
+        match generate_harness(&f, HarnessTargetMode::ExternalCrate, &offline).unwrap() {
+            HarnessPlan::Ready(h) => {
+                assert!(h.code.contains("std::path::Path::new(&__raw_p)"));
+                assert!(h.code.contains("let lines: Vec<&str>"));
+                assert!(h.code.contains("opt.as_deref()"));
+                assert!(h.code.contains(".prop_map(Ok)"));
+                assert!(h.code.contains("proptest::collection::btree_set"));
+                assert!(h.code.contains("proptest::array::uniform4"));
+                assert!(syn::parse_file(&h.code).is_ok());
             }
             HarnessPlan::Skip(r) => panic!("unexpected skip: {r}"),
         }
