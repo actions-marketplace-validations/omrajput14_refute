@@ -526,6 +526,19 @@ pub fn run_proptest_harness(
                 )),
             });
         }
+        if is_non_std_path_error(func, &combined_build) {
+            return Ok(FunctionResult {
+                function: func.clone(),
+                status: VerificationStatus::Skipped,
+                backend: VerificationBackend::Proptest,
+                harness: Some(harness.clone()),
+                counterexample: None,
+                duration_ms: start.elapsed().as_millis() as u64,
+                message: Some(
+                    "parameter `Path` is not `std::path::Path`; set an LLM API key to synthesize a custom strategy".to_string(),
+                ),
+            });
+        }
         return Ok(FunctionResult {
             function: func.clone(),
             status: VerificationStatus::Error,
@@ -1374,6 +1387,16 @@ fn is_missing_default_error(output: &str) -> bool {
     output.contains("E0277") && output.contains("Default` is not satisfied")
 }
 
+fn is_non_std_path_error(func: &ChangedFunction, output: &str) -> bool {
+    let mentions_unqualified_path = func
+        .params
+        .iter()
+        .any(|p| p.ty.contains("Path") && !p.ty.contains("std::path::Path"));
+    mentions_unqualified_path
+        && output.contains("E0308")
+        && (output.contains("found `std::path::Path") || output.contains("found `&std::path::Path"))
+}
+
 fn summarize_failure(output: &str) -> String {
     let mut rendered_errors = Vec::new();
     let mut plain_lines = Vec::new();
@@ -1635,5 +1658,18 @@ error: could not compile `refute-harness` due to 1 previous error"#;
         );
         assert!(!summary.contains("\"reason\""));
         assert!(!summary.contains("unused import"));
+    }
+
+    #[test]
+    fn detects_non_std_path_type_mismatch_for_graceful_skip() {
+        let mut func = sample_fn();
+        func.params = vec![FnParam {
+            name: "path".to_string(),
+            ty: "&Path".to_string(),
+        }];
+        let err =
+            "error[E0308]: mismatched types\n  expected `&syn::Path`, found `&std::path::Path`";
+        assert!(is_non_std_path_error(&func, err));
+        assert!(!is_non_std_path_error(&sample_fn(), err));
     }
 }
