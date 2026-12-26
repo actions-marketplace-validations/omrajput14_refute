@@ -947,6 +947,8 @@ mod tests {
             signature: "pub fn divide(a: i32, b: i32) -> i32".to_string(),
             params,
             return_type: Some("i32".to_string()),
+            impl_has_default: None,
+            impl_unit_variants: vec![],
             source: "pub fn divide(a: i32, b: i32) -> i32 { a / b }".to_string(),
         }
     }

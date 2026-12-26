@@ -315,6 +315,26 @@ pub fn run_proptest_harness(
     }
 
     if !build_out.status.is_some_and(|s| s.success()) {
+        let combined_build = format!("{}\n{}", build_out.stdout, build_out.stderr);
+        if crate::generator::validate_impl_context(func)
+            .ok()
+            .flatten()
+            .is_some()
+            && is_missing_default_error(&combined_build)
+        {
+            return Ok(FunctionResult {
+                function: func.clone(),
+                status: VerificationStatus::Skipped,
+                backend: VerificationBackend::Proptest,
+                harness: Some(harness.clone()),
+                counterexample: None,
+                duration_ms: start.elapsed().as_millis() as u64,
+                message: Some(format!(
+                    "impl receiver `{}` does not implement `Default`",
+                    func.impl_type.as_deref().unwrap_or("Self")
+                )),
+            });
+        }
         return Ok(FunctionResult {
             function: func.clone(),
             status: VerificationStatus::Error,
@@ -322,10 +342,7 @@ pub fn run_proptest_harness(
             harness: Some(harness.clone()),
             counterexample: None,
             duration_ms: start.elapsed().as_millis() as u64,
-            message: Some(summarize_failure(&format!(
-                "{}\n{}",
-                build_out.stdout, build_out.stderr
-            ))),
+            message: Some(summarize_failure(&combined_build)),
         });
     }
 
@@ -908,13 +925,10 @@ fn build_reproduction_test(
             append_repro_binding(&mut bindings, &mut args, param, val, &type_params);
         }
 
-        let call_expr = if has_receiver
-            && let Some(type_path) = crate::generator::impl_type_for_mode(func, target_mode)
+        let call_expr = if let Some(init) = crate::generator::receiver_init_expr(func, target_mode)
         {
             let turbofish = crate::generator::generic_turbofish(func);
-            bindings.push(format!(
-                "    let __self = <{type_path} as Default>::default();"
-            ));
+            bindings.push(format!("    let __self = {init};"));
             format!("__self.{}{turbofish}({})", func.name, args.join(", "))
         } else {
             format!("{call_target}({})", args.join(", "))
@@ -1043,6 +1057,10 @@ fn split_top_level_assignments(input: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+fn is_missing_default_error(output: &str) -> bool {
+    output.contains("E0277") && output.contains("Default` is not satisfied")
+}
+
 fn summarize_failure(output: &str) -> String {
     let mut rendered_errors = Vec::new();
     let mut plain_lines = Vec::new();
@@ -1109,6 +1127,8 @@ mod tests {
                 },
             ],
             return_type: Some("i32".to_string()),
+            impl_has_default: None,
+            impl_unit_variants: vec![],
             source: "pub fn divide(a: i32, b: i32) -> i32 { a / b }".to_string(),
         }
     }
@@ -1201,6 +1221,8 @@ minimal failing input: a = 0, b = 0
                 },
             ],
             return_type: Some("i32".to_string()),
+            impl_has_default: None,
+            impl_unit_variants: vec![],
             source: "pub fn div_self(&self, x: i32) -> i32 { self.val / x }".to_string(),
         };
         let repro_method =
@@ -1229,6 +1251,8 @@ minimal failing input: a = 0, b = 0
                 ty: "&[T]".to_string(),
             }],
             return_type: Some("T".to_string()),
+            impl_has_default: None,
+            impl_unit_variants: vec![],
             source: "pub fn pick_first<T: Clone>(items: &[T]) -> T { items[0].clone() }"
                 .to_string(),
         };

@@ -1,12 +1,13 @@
 use crate::model::{ChangedFunction, FnParam};
 use anyhow::{Context, Result};
 use quote::ToTokens;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, FnArg, ImplItemFn, ItemFn, ItemImpl, ItemMod, Pat, ReturnType, Signature, Visibility,
+    Attribute, Fields, FnArg, ImplItemFn, Item, ItemEnum, ItemFn, ItemImpl, ItemMod, ItemStruct,
+    Meta, Pat, ReturnType, Signature, Type, Visibility,
 };
 
 /// Extracts all Rust functions in `source` whose line span intersects `changed_lines`.
@@ -21,6 +22,7 @@ pub fn extract_changed_functions(
 
     let lines: Vec<&str> = source.lines().collect();
     let base_module_path = module_path_from_file(file_path);
+    let type_info = collect_file_type_info(&syntax.items);
 
     let mut visitor = FnVisitor {
         crate_name: crate_name.map(ToOwned::to_owned),
@@ -30,11 +32,98 @@ pub fn extract_changed_functions(
         module_path: base_module_path,
         enclosing_mods_public: true,
         impl_type: None,
+        type_info: &type_info,
         results: Vec::new(),
     };
     visitor.visit_file(&syntax);
 
     Ok(visitor.results)
+}
+
+#[derive(Debug, Default, Clone)]
+struct TypeDefaultInfo {
+    has_default: bool,
+    unit_variants: Vec<String>,
+}
+
+fn collect_file_type_info(items: &[Item]) -> HashMap<String, TypeDefaultInfo> {
+    let mut map: HashMap<String, TypeDefaultInfo> = HashMap::new();
+    collect_items_type_info(items, &mut map);
+    map
+}
+
+fn collect_items_type_info(items: &[Item], map: &mut HashMap<String, TypeDefaultInfo>) {
+    for item in items {
+        match item {
+            Item::Struct(ItemStruct { attrs, ident, .. }) => {
+                let entry = map.entry(ident.to_string()).or_default();
+                if derives_default(attrs) {
+                    entry.has_default = true;
+                }
+            }
+            Item::Enum(ItemEnum {
+                attrs,
+                ident,
+                variants,
+                ..
+            }) => {
+                let entry = map.entry(ident.to_string()).or_default();
+                if derives_default(attrs) {
+                    entry.has_default = true;
+                }
+                for v in variants {
+                    if matches!(v.fields, Fields::Unit) {
+                        entry.unit_variants.push(v.ident.to_string());
+                    }
+                }
+            }
+            Item::Impl(ItemImpl {
+                trait_: Some((_, trait_path, _)),
+                self_ty,
+                ..
+            }) => {
+                if trait_path
+                    .segments
+                    .last()
+                    .is_some_and(|s| s.ident == "Default")
+                    && let Type::Path(tp) = self_ty.as_ref()
+                    && let Some(seg) = tp.path.segments.last()
+                {
+                    map.entry(seg.ident.to_string()).or_default().has_default = true;
+                }
+            }
+            Item::Mod(ItemMod {
+                content: Some((_, mod_items)),
+                ..
+            }) => {
+                collect_items_type_info(mod_items, map);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn derives_default(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !attr.path().is_ident("derive") {
+            return false;
+        }
+        let mut found = false;
+        let _ = attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("Default") {
+                found = true;
+            }
+            Ok(())
+        });
+        if !found && let Meta::List(list) = &attr.meta {
+            return list
+                .tokens
+                .to_string()
+                .split(',')
+                .any(|p| p.trim() == "Default");
+        }
+        found
+    })
 }
 
 /// Derives a crate-relative module path from a file path such as `src/net/codec.rs`.
@@ -76,6 +165,7 @@ struct FnVisitor<'a> {
     module_path: Vec<String>,
     enclosing_mods_public: bool,
     impl_type: Option<String>,
+    type_info: &'a HashMap<String, TypeDefaultInfo>,
     results: Vec<ChangedFunction>,
 }
 
@@ -119,6 +209,13 @@ impl<'a> FnVisitor<'a> {
         let signature = format_signature(vis, sig);
         let source = slice_lines(self.lines, start_line, end_line);
 
+        let (impl_has_default, impl_unit_variants) = self
+            .impl_type
+            .as_deref()
+            .and_then(|ty| self.type_info.get(ty))
+            .map(|info| (Some(info.has_default), info.unit_variants.clone()))
+            .unwrap_or((None, Vec::new()));
+
         self.results.push(ChangedFunction {
             name,
             qualified_path,
@@ -134,6 +231,8 @@ impl<'a> FnVisitor<'a> {
             signature,
             params,
             return_type,
+            impl_has_default,
+            impl_unit_variants,
             source,
         });
     }
@@ -378,9 +477,38 @@ impl Default for Counter {
         assert_eq!(funcs[1].params[0].name, "self");
         assert_eq!(funcs[1].params[0].ty, "&self");
         assert_eq!(funcs[1].params[1].name, "delta");
+        assert_eq!(funcs[1].impl_has_default, Some(true));
+        assert!(funcs[1].impl_unit_variants.is_empty());
 
         assert_eq!(funcs[2].name, "bump");
         assert_eq!(funcs[2].params[0].ty, "&mut self");
+    }
+
+    #[test]
+    fn detects_default_derive_explicit_impl_and_unit_enum_variants() {
+        let src = r#"
+#[derive(Debug, Default)]
+pub struct WithDefault;
+
+impl WithDefault {
+    pub fn f(&self) -> i32 { 1 }
+}
+
+pub enum Level {
+    Low,
+    High,
+}
+
+impl Level {
+    pub fn code(&self) -> u8 { 0 }
+}
+"#;
+        let changed = BTreeSet::from([6usize, 15usize]);
+        let funcs = extract_changed_functions(Some("demo"), "src/lib.rs", src, &changed).unwrap();
+        assert_eq!(funcs.len(), 2);
+        assert_eq!(funcs[0].impl_has_default, Some(true));
+        assert_eq!(funcs[1].impl_has_default, Some(false));
+        assert_eq!(funcs[1].impl_unit_variants, vec!["Low", "High"]);
     }
 
     #[test]

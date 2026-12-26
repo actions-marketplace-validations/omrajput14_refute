@@ -66,6 +66,11 @@ pub fn generate_harness(
             "unsafe functions are skipped by default in MVP".to_string(),
         ));
     }
+    if func.name == "main" && func.impl_type.is_none() && func.params.is_empty() {
+        return Ok(HarnessPlan::Skip(
+            "binary entry point `main()` is skipped".to_string(),
+        ));
+    }
     if let Err(reason) = analyze_generics(func) {
         return Ok(HarnessPlan::Skip(reason));
     }
@@ -289,6 +294,10 @@ pub(crate) fn validate_impl_context(
         Ok(FnArg::Receiver(recv)) if recv.colon_token.is_none() => {
             if recv.reference.is_some() && recv.mutability.is_some() {
                 Err("`&mut self` methods are skipped by default".to_string())
+            } else if func.impl_has_default == Some(false) && func.impl_unit_variants.is_empty() {
+                Err(format!(
+                    "impl type `{impl_ty}` does not visibly implement Default"
+                ))
             } else if recv.reference.is_some() {
                 Ok(Some(ReceiverKind::SharedRef))
             } else {
@@ -296,6 +305,21 @@ pub(crate) fn validate_impl_context(
             }
         }
         _ => Err(format!("unsupported method receiver `{}`", first.ty)),
+    }
+}
+
+pub(crate) fn receiver_init_expr(
+    func: &ChangedFunction,
+    mode: HarnessTargetMode,
+) -> Option<String> {
+    validate_impl_context(func).ok().flatten()?;
+    let type_path = impl_type_for_mode(func, mode)?;
+    if func.impl_has_default != Some(true)
+        && let Some(variant) = func.impl_unit_variants.first()
+    {
+        Some(format!("{type_path}::{variant}"))
+    } else {
+        Some(format!("<{type_path} as Default>::default()"))
     }
 }
 
@@ -587,14 +611,11 @@ pub fn build_llm_prompt(
 ) -> String {
     let call_target = call_target_for_mode(func, target_mode);
     let turbofish = generic_turbofish(func);
-    let receiver = validate_impl_context(func).ok().flatten();
-    let type_path = impl_type_for_mode(func, target_mode);
+    let init_expr = receiver_init_expr(func, target_mode);
 
-    let call_shape = if receiver.is_some()
-        && let Some(tp) = &type_path
-    {
+    let call_shape = if let Some(init) = &init_expr {
         format!(
-            "let __self = <{tp} as Default>::default(); let _ = __self.{}{turbofish}(...);",
+            "let __self = {init}; let _ = __self.{}{turbofish}(...);",
             func.name
         )
     } else {
@@ -603,11 +624,9 @@ pub fn build_llm_prompt(
 
     let context_instruction = match target_mode {
         HarnessTargetMode::ExternalCrate => {
-            if receiver.is_some()
-                && let Some(tp) = &type_path
-            {
+            if let Some(init) = &init_expr {
                 format!(
-                    "Instantiate `<{tp} as Default>::default()` and call `.{}{turbofish}(...)` from the target crate (already in Cargo dependencies).",
+                    "Instantiate `{init}` and call `.{}{turbofish}(...)` from the target crate (already in Cargo dependencies).",
                     func.name
                 )
             } else {
@@ -617,11 +636,9 @@ pub fn build_llm_prompt(
             }
         }
         HarnessTargetMode::InCrateModule => {
-            if receiver.is_some()
-                && let Some(tp) = &type_path
-            {
+            if let Some(init) = &init_expr {
                 format!(
-                    "This test will run inside `#[cfg(test)] mod __refute_tests {{ use super::*; ... }}`; instantiate `<{tp} as Default>::default()` and call `.{}{turbofish}(...)` directly without redefining it.",
+                    "This test will run inside `#[cfg(test)] mod __refute_tests {{ use super::*; ... }}`; instantiate `{init}` and call `.{}{turbofish}(...)` directly without redefining it.",
                     func.name
                 )
             } else {
@@ -984,12 +1001,10 @@ pub fn generate_via_template(
         sections.push(func.source.clone());
     }
 
-    let call_body = if receiver.is_some() {
-        let type_path =
-            impl_type_for_mode(func, target_mode).context("receiver method missing impl_type")?;
+    let call_body = if let Some(init) = receiver_init_expr(func, target_mode) {
         let turbofish = generic_turbofish(func);
         format!(
-            "let __self = <{type_path} as Default>::default();\n        let _ = __self.{}{turbofish}({});",
+            "let __self = {init};\n        let _ = __self.{}{turbofish}({});",
             func.name,
             call_args.join(", "),
         )
@@ -1144,6 +1159,8 @@ mod tests {
             signature: "pub fn divide(a: i32, b: i32) -> i32".to_string(),
             params,
             return_type: Some("i32".to_string()),
+            impl_has_default: None,
+            impl_unit_variants: vec![],
             source: "pub fn divide(a: i32, b: i32) -> i32 { a / b }".to_string(),
         }
     }
@@ -1311,6 +1328,8 @@ mod tests {
                 ty: "i32".to_string(),
             }],
             return_type: Some("Self".to_string()),
+            impl_has_default: Some(true),
+            impl_unit_variants: vec![],
             source: "pub fn new(initial: i32) -> Self { Self { value: initial } }".to_string(),
         };
 
@@ -1354,6 +1373,8 @@ mod tests {
                 },
             ],
             return_type: Some("i32".to_string()),
+            impl_has_default: Some(true),
+            impl_unit_variants: vec![],
             source: "pub fn add(&self, delta: i32) -> i32 { self.value + delta }".to_string(),
         };
 
@@ -1420,6 +1441,8 @@ mod tests {
                 },
             ],
             return_type: None,
+            impl_has_default: Some(true),
+            impl_unit_variants: vec![],
             source: "pub fn bump(&mut self, x: i32) {}".to_string(),
         };
         assert!(matches!(
@@ -1445,6 +1468,8 @@ mod tests {
                 ty: "&self".to_string(),
             }],
             return_type: Some("usize".to_string()),
+            impl_has_default: None,
+            impl_unit_variants: vec![],
             source: "pub fn len(&self) -> usize { 0 }".to_string(),
         };
         assert!(matches!(
@@ -1470,6 +1495,8 @@ mod tests {
                 ty: "self".to_string(),
             }],
             return_type: Some("i32".to_string()),
+            impl_has_default: Some(true),
+            impl_unit_variants: vec![],
             source: "pub fn into_inner(self) -> i32 { self.value }".to_string(),
         };
         assert!(matches!(
@@ -1519,6 +1546,8 @@ mod tests {
                 ty: "&[T]".to_string(),
             }],
             return_type: Some("Option<T>".to_string()),
+            impl_has_default: None,
+            impl_unit_variants: vec![],
             source: "pub fn first<T: Clone + PartialEq>(items: &[T]) -> Option<T> { items.first().cloned() }".to_string(),
         };
 
@@ -1560,6 +1589,8 @@ mod tests {
                 },
             ],
             return_type: Some("bool".to_string()),
+            impl_has_default: None,
+            impl_unit_variants: vec![],
             source: "pub fn pair_eq<'a, T, U>(a: &'a [T], b: U) -> bool where T: Ord + Hash, U: Copy + Debug + Default { !a.is_empty() }".to_string(),
         };
 
@@ -1602,5 +1633,63 @@ mod tests {
             generate_harness(&multi_lifetime, HarnessTargetMode::ExternalCrate, &offline).unwrap(),
             HarnessPlan::Skip(_)
         ));
+    }
+
+    #[test]
+    fn skips_non_default_struct_methods_and_supports_unit_enum_methods() {
+        let offline = GeneratorConfig {
+            offline: true,
+            ..Default::default()
+        };
+
+        let no_default = ChangedFunction {
+            name: "read_val".to_string(),
+            qualified_path: "demo::NoDefault::read_val".to_string(),
+            module_path: vec![],
+            impl_type: Some("NoDefault".to_string()),
+            is_pub: true,
+            is_async: false,
+            is_unsafe: false,
+            has_generics: false,
+            file_path: "src/lib.rs".to_string(),
+            start_line: 1,
+            end_line: 3,
+            signature: "pub fn read_val(&self, x: i32) -> i32".to_string(),
+            params: vec![
+                FnParam {
+                    name: "self".to_string(),
+                    ty: "&self".to_string(),
+                },
+                FnParam {
+                    name: "x".to_string(),
+                    ty: "i32".to_string(),
+                },
+            ],
+            return_type: Some("i32".to_string()),
+            impl_has_default: Some(false),
+            impl_unit_variants: vec![],
+            source: "pub fn read_val(&self, x: i32) -> i32 { x }".to_string(),
+        };
+        assert!(matches!(
+            generate_harness(&no_default, HarnessTargetMode::ExternalCrate, &offline).unwrap(),
+            HarnessPlan::Skip(_)
+        ));
+
+        let unit_enum = ChangedFunction {
+            name: "score".to_string(),
+            qualified_path: "demo::Severity::score".to_string(),
+            module_path: vec![],
+            impl_type: Some("Severity".to_string()),
+            impl_has_default: Some(false),
+            impl_unit_variants: vec!["Low".to_string(), "High".to_string()],
+            ..no_default
+        };
+        match generate_harness(&unit_enum, HarnessTargetMode::ExternalCrate, &offline).unwrap() {
+            HarnessPlan::Ready(h) => {
+                assert!(h.code.contains("let __self = demo::Severity::Low;"));
+                assert!(h.code.contains("let _ = __self.score(x);"));
+            }
+            HarnessPlan::Skip(r) => panic!("unexpected skip: {r}"),
+        }
     }
 }

@@ -27,6 +27,12 @@ pub struct ChangedFunction {
     pub params: Vec<FnParam>,
     /// Serialized return type metadata included for coding-agent `--list-only` consumers.
     pub return_type: Option<String>,
+    /// Whether the enclosing `impl` type visibly implements `Default` in the same file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impl_has_default: Option<bool>,
+    /// Unit variants when the enclosing `impl` type is an enum defined in the same file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub impl_unit_variants: Vec<String>,
     pub source: String,
 }
 
