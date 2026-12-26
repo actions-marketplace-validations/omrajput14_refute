@@ -1044,13 +1044,40 @@ fn split_top_level_assignments(input: &str) -> Vec<(String, String)> {
 }
 
 fn summarize_failure(output: &str) -> String {
-    let lines: Vec<&str> = output
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    let tail_start = lines.len().saturating_sub(12);
-    lines[tail_start..].join("\n")
+    let mut rendered_errors = Vec::new();
+    let mut plain_lines = Vec::new();
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('{')
+            && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        {
+            if val["reason"].as_str() == Some("compiler-message")
+                && val["message"]["level"].as_str() == Some("error")
+                && let Some(rendered) = val["message"]["rendered"].as_str()
+            {
+                rendered_errors.push(rendered.trim().to_string());
+            }
+            continue;
+        }
+        plain_lines.push(trimmed);
+    }
+
+    if !rendered_errors.is_empty() {
+        let joined = rendered_errors
+            .into_iter()
+            .take(3)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let kept: Vec<&str> = joined.lines().take(24).collect();
+        return kept.join("\n");
+    }
+
+    let tail_start = plain_lines.len().saturating_sub(12);
+    plain_lines[tail_start..].join("\n")
 }
 
 #[cfg(test)]
@@ -1255,5 +1282,21 @@ minimal failing input: a = 0, b = 0
             ),
             vec!["--lib"]
         );
+    }
+
+    #[test]
+    fn summarizes_cargo_json_compiler_errors_concisely() {
+        let json_output = r#"{"reason":"compiler-artifact","profile":{"test":false},"executable":null}
+{"reason":"compiler-message","message":{"level":"warning","rendered":"warning: unused import"}}
+{"reason":"compiler-message","message":{"level":"error","rendered":"error[E0277]: the trait bound `Scanner: Default` is not satisfied\n --> tests/harness.rs:7:23\n"}}
+{"reason":"compiler-message","message":{"level":"failure-note","rendered":"For more information about this error, try `rustc --explain E0277`."}}
+error: could not compile `refute-harness` due to 1 previous error"#;
+
+        let summary = summarize_failure(json_output);
+        assert!(
+            summary.contains("error[E0277]: the trait bound `Scanner: Default` is not satisfied")
+        );
+        assert!(!summary.contains("\"reason\""));
+        assert!(!summary.contains("unused import"));
     }
 }
