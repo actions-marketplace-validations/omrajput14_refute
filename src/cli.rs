@@ -9,7 +9,8 @@ use crate::model::{
 };
 use crate::report::{to_json_pretty, to_markdown_comment, to_text_summary};
 use crate::runner::{
-    CrateInfo, RunConfig, discover_crate_for_file, run_proptest_harness, select_target_mode,
+    CrateInfo, PendingProptest, RunConfig, discover_crate_for_file, run_proptest_batch,
+    run_proptest_harness, select_target_mode,
 };
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
@@ -162,7 +163,9 @@ fn run() -> Result<bool> {
 
     let scratch = tempfile::tempdir().context("failed to create temporary scratch directory")?;
     let mut crate_cache: HashMap<PathBuf, Option<CrateInfo>> = HashMap::new();
-    let mut results = Vec::new();
+    let mut results: Vec<Option<FunctionResult>> = Vec::new();
+    let mut pending_proptests: Vec<PendingProptest> = Vec::new();
+    let mut pending_indices: Vec<usize> = Vec::new();
 
     for file_diff in &file_diffs {
         let abs_path = repo_root.join(&file_diff.path);
@@ -191,7 +194,7 @@ fn run() -> Result<bool> {
 
         for func in changed_fns {
             if cli.list_only {
-                results.push(FunctionResult {
+                results.push(Some(FunctionResult {
                     function: func,
                     status: VerificationStatus::Skipped,
                     backend: VerificationBackend::Proptest,
@@ -199,53 +202,25 @@ fn run() -> Result<bool> {
                     counterexample: None,
                     duration_ms: 0,
                     message: Some("skipped execution (--list-only)".to_string()),
-                });
+                }));
                 continue;
             }
 
             let target_mode = select_target_mode(&func, crate_info.as_ref());
             match generate_harness(&func, target_mode, &gen_config) {
                 Ok(HarnessPlan::Ready(harness)) => {
-                    let mut res = run_proptest_harness(
-                        &func,
-                        &harness,
-                        crate_info.as_ref(),
+                    let slot = results.len();
+                    results.push(None);
+                    pending_indices.push(slot);
+                    pending_proptests.push(PendingProptest {
+                        func: func.clone(),
+                        harness,
+                        crate_info: crate_info.clone(),
                         target_mode,
-                        &repo_root,
-                        scratch.path(),
-                        &run_config,
-                    )?;
-
-                    // If an LLM-generated harness errored (e.g. failed to compile),
-                    // fall back once to the deterministic template generator.
-                    if res.status == VerificationStatus::Error
-                        && matches!(harness.generator, GeneratorKind::Llm { .. })
-                    {
-                        let test_name = sanitize_test_name(&func);
-                        if let Ok(HarnessPlan::Ready(mut fallback)) =
-                            generate_via_template(&func, &test_name, target_mode, gen_config.cases)
-                        {
-                            let llm_err = res.message.clone().unwrap_or_default();
-                            fallback.notes.push(format!(
-                                "LLM harness failed execution/build ({llm_err}); fell back to template."
-                            ));
-                            let fallback_scratch = scratch.path().join("fallback");
-                            res = run_proptest_harness(
-                                &func,
-                                &fallback,
-                                crate_info.as_ref(),
-                                target_mode,
-                                &repo_root,
-                                &fallback_scratch,
-                                &run_config,
-                            )?;
-                        }
-                    }
-
-                    results.push(res);
+                    });
                 }
                 Ok(HarnessPlan::Skip(reason)) => {
-                    results.push(FunctionResult {
+                    results.push(Some(FunctionResult {
                         function: func.clone(),
                         status: VerificationStatus::Skipped,
                         backend: VerificationBackend::Proptest,
@@ -253,10 +228,10 @@ fn run() -> Result<bool> {
                         counterexample: None,
                         duration_ms: 0,
                         message: Some(reason),
-                    });
+                    }));
                 }
                 Err(err) => {
-                    results.push(FunctionResult {
+                    results.push(Some(FunctionResult {
                         function: func.clone(),
                         status: VerificationStatus::Error,
                         backend: VerificationBackend::Proptest,
@@ -264,7 +239,7 @@ fn run() -> Result<bool> {
                         counterexample: None,
                         duration_ms: 0,
                         message: Some(format!("harness generation failed: {err:#}")),
-                    });
+                    }));
                 }
             }
 
@@ -280,10 +255,10 @@ fn run() -> Result<bool> {
                             scratch.path(),
                             &run_config,
                         )?;
-                        results.push(kani_res);
+                        results.push(Some(kani_res));
                     }
                     KaniPlan::Skip(reason) => {
-                        results.push(FunctionResult {
+                        results.push(Some(FunctionResult {
                             function: func,
                             status: VerificationStatus::Skipped,
                             backend: VerificationBackend::Kani,
@@ -291,14 +266,55 @@ fn run() -> Result<bool> {
                             counterexample: None,
                             duration_ms: 0,
                             message: Some(reason),
-                        });
+                        }));
                     }
                 }
             }
         }
     }
 
-    let report = RefuteReport::from_results(cli.base, cli.head, results);
+    if !pending_proptests.is_empty() {
+        let batch_results =
+            run_proptest_batch(&pending_proptests, &repo_root, scratch.path(), &run_config)?;
+        for ((slot, item), mut res) in pending_indices
+            .into_iter()
+            .zip(pending_proptests)
+            .zip(batch_results)
+        {
+            // If an LLM-generated harness errored (e.g. failed to compile),
+            // fall back once to the deterministic template generator.
+            if res.status == VerificationStatus::Error
+                && matches!(item.harness.generator, GeneratorKind::Llm { .. })
+            {
+                let test_name = sanitize_test_name(&item.func);
+                if let Ok(HarnessPlan::Ready(mut fallback)) = generate_via_template(
+                    &item.func,
+                    &test_name,
+                    item.target_mode,
+                    gen_config.cases,
+                ) {
+                    let llm_err = res.message.clone().unwrap_or_default();
+                    fallback.notes.push(format!(
+                        "LLM harness failed execution/build ({llm_err}); fell back to template."
+                    ));
+                    let fallback_scratch = scratch.path().join("fallback");
+                    res = run_proptest_harness(
+                        &item.func,
+                        &fallback,
+                        item.crate_info.as_ref(),
+                        item.target_mode,
+                        &repo_root,
+                        &fallback_scratch,
+                        &run_config,
+                    )?;
+                }
+            }
+            results[slot] = Some(res);
+        }
+    }
+
+    let final_results: Vec<FunctionResult> = results.into_iter().flatten().collect();
+    let report = RefuteReport::from_results(cli.base, cli.head, final_results);
     if let Some(md_path) = &cli.markdown_out {
         if let Some(parent) = md_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;

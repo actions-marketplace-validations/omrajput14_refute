@@ -5,6 +5,7 @@ use crate::model::{
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -252,6 +253,216 @@ pub fn select_target_mode(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingProptest {
+    pub func: ChangedFunction,
+    pub harness: GeneratedHarness,
+    pub crate_info: Option<CrateInfo>,
+    pub target_mode: HarnessTargetMode,
+}
+
+fn default_target_dir(config: &RunConfig) -> PathBuf {
+    config
+        .target_dir
+        .clone()
+        .or_else(|| std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| std::env::temp_dir().join("refute-target-cache"))
+}
+
+/// Compiles `proptest` harnesses in batches grouped by crate and target mode,
+/// falling back to isolated per-function compilation if a batch build fails.
+pub fn run_proptest_batch(
+    items: &[PendingProptest],
+    repo_root: &Path,
+    scratch_root: &Path,
+    config: &RunConfig,
+) -> Result<Vec<FunctionResult>> {
+    let mut ordered: Vec<Option<FunctionResult>> = vec![None; items.len()];
+
+    type BatchKey = (u8, Option<PathBuf>, Vec<String>);
+    let mut groups: BTreeMap<BatchKey, Vec<usize>> = BTreeMap::new();
+
+    for (idx, item) in items.iter().enumerate() {
+        let mode_tag = match item.target_mode {
+            HarnessTargetMode::ExternalCrate => 0,
+            HarnessTargetMode::InCrateModule => 1,
+            HarnessTargetMode::StandaloneInline => 2,
+        };
+        let manifest_dir = item.crate_info.as_ref().map(|c| c.manifest_dir.clone());
+        let target_args = match (&item.target_mode, &item.crate_info) {
+            (HarnessTargetMode::InCrateModule, Some(info)) => {
+                let abs_target = repo_root.join(&item.func.file_path);
+                let rel = abs_target
+                    .strip_prefix(&info.manifest_dir)
+                    .unwrap_or(&abs_target);
+                select_cargo_target_args(info, &abs_target, rel)
+            }
+            _ => Vec::new(),
+        };
+        groups
+            .entry((mode_tag, manifest_dir, target_args))
+            .or_default()
+            .push(idx);
+    }
+
+    for (group_idx, ((mode_tag, _, target_args), indices)) in groups.into_iter().enumerate() {
+        if indices.len() == 1 {
+            let idx = indices[0];
+            let item = &items[idx];
+            let res = run_proptest_harness(
+                &item.func,
+                &item.harness,
+                item.crate_info.as_ref(),
+                item.target_mode,
+                repo_root,
+                scratch_root,
+                config,
+            )?;
+            ordered[idx] = Some(res);
+            continue;
+        }
+
+        let batch_dir = scratch_root.join(format!("batch_{group_idx}"));
+        fs::create_dir_all(&batch_dir)?;
+        let target_dir = default_target_dir(config);
+        let first_item = &items[indices[0]];
+
+        let (manifest_path, build_args, lock_cache_path) = if mode_tag == 1 {
+            let info = first_item
+                .crate_info
+                .as_ref()
+                .context("InCrateModule batch requires CrateInfo")?;
+            let crate_copy = prepare_in_crate_copy(info, &batch_dir)?;
+            let mut by_file: BTreeMap<String, Vec<&PendingProptest>> = BTreeMap::new();
+            for &idx in &indices {
+                let item = &items[idx];
+                by_file
+                    .entry(item.func.file_path.clone())
+                    .or_default()
+                    .push(item);
+            }
+            for (file_path, file_items) in by_file {
+                let abs_target = repo_root.join(&file_path);
+                let rel = abs_target
+                    .strip_prefix(&info.manifest_dir)
+                    .with_context(|| {
+                        format!(
+                            "file `{}` is outside crate `{}`",
+                            abs_target.display(),
+                            info.manifest_dir.display()
+                        )
+                    })?;
+                let copied_file = crate_copy.join(rel);
+                let mut content = fs::read_to_string(&copied_file)?;
+                for (i, item) in file_items.iter().enumerate() {
+                    content.push_str(&format!(
+                        "\n\n#[cfg(test)]\nmod __refute_tests_b{i} {{\n    use super::*;\n{}\n}}\n",
+                        item.harness.code
+                    ));
+                }
+                fs::write(&copied_file, content)?;
+            }
+            (crate_copy.join("Cargo.toml"), target_args, None)
+        } else {
+            let manifest_path = build_external_manifest(
+                first_item.crate_info.as_ref(),
+                first_item.target_mode,
+                &batch_dir,
+            )?;
+            let tests_dir = batch_dir.join("tests");
+            fs::create_dir_all(&tests_dir)?;
+            for &idx in &indices {
+                let item = &items[idx];
+                fs::write(
+                    tests_dir.join(format!("{}.rs", item.harness.test_name)),
+                    &item.harness.code,
+                )?;
+            }
+            let lock_cache = if first_item.target_mode == HarnessTargetMode::StandaloneInline {
+                let cache = target_dir.join("refute-standalone.lock");
+                if cache.is_file() {
+                    let _ = fs::copy(&cache, batch_dir.join("Cargo.lock"));
+                }
+                Some(cache)
+            } else {
+                None
+            };
+            (manifest_path, vec!["--tests".to_string()], lock_cache)
+        };
+
+        let build_out = compile_harness_package(
+            &manifest_path,
+            &build_args,
+            &target_dir,
+            &batch_dir,
+            config.build_timeout_secs,
+        )?;
+
+        if build_out.timed_out || !build_out.status.is_some_and(|s| s.success()) {
+            // Fall back to isolated per-function compilation so one failing harness
+            // does not block sibling functions in the same crate.
+            let fallback_root = batch_dir.join("isolated");
+            for &idx in &indices {
+                let item = &items[idx];
+                let res = run_proptest_harness(
+                    &item.func,
+                    &item.harness,
+                    item.crate_info.as_ref(),
+                    item.target_mode,
+                    repo_root,
+                    &fallback_root,
+                    config,
+                )?;
+                ordered[idx] = Some(res);
+            }
+            continue;
+        }
+
+        if let Some(lock_cache) = lock_cache_path {
+            let generated_lock = batch_dir.join("Cargo.lock");
+            if generated_lock.is_file() {
+                let _ = fs::create_dir_all(&target_dir);
+                let _ = fs::copy(&generated_lock, &lock_cache);
+            }
+        }
+
+        let by_name = extract_test_executables_by_name(&build_out.stdout);
+        let all_exes = extract_test_executables(&build_out.stdout);
+
+        for &idx in &indices {
+            let item = &items[idx];
+            let case_dir = batch_dir.join(&item.harness.test_name);
+            fs::create_dir_all(&case_dir)?;
+            let fn_start = Instant::now();
+
+            let selected_exes: Vec<PathBuf> =
+                if item.target_mode == HarnessTargetMode::InCrateModule {
+                    all_exes.clone()
+                } else if let Some(exe) = by_name.get(&item.harness.test_name) {
+                    vec![exe.clone()]
+                } else {
+                    all_exes.clone()
+                };
+
+            let res = execute_test_executables(
+                &item.func,
+                &item.harness,
+                item.target_mode,
+                &case_dir,
+                &selected_exes,
+                config,
+                fn_start,
+            )?;
+            ordered[idx] = Some(res);
+        }
+    }
+
+    Ok(ordered
+        .into_iter()
+        .map(|opt| opt.expect("every batch item must produce a result"))
+        .collect())
+}
+
 /// Executes a generated `proptest` harness with separated build/test timeouts,
 /// deadlock-free log redirection, process-group cleanup, and env scrubbing.
 pub fn run_proptest_harness(
@@ -270,34 +481,14 @@ pub fn run_proptest_harness(
     let (manifest_path, build_args) =
         prepare_harness_package(func, harness, crate_info, target_mode, repo_root, &case_dir)?;
 
-    let target_dir = config
-        .target_dir
-        .clone()
-        .or_else(|| std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from))
-        .unwrap_or_else(|| std::env::temp_dir().join("refute-target-cache"));
-
-    // Phase A: Compile test binary (`cargo test --no-run --message-format=json`).
-    let mut build_cmd = Command::new("cargo");
-    build_cmd
-        .arg("test")
-        .arg("--no-run")
-        .arg("--message-format=json")
-        .arg("--manifest-path")
-        .arg(&manifest_path)
-        .arg("--target-dir")
-        .arg(&target_dir);
-    for arg in &build_args {
-        build_cmd.arg(arg);
-    }
-    scrub_secret_env(&mut build_cmd);
-
-    let build_out = run_with_timeout(
-        build_cmd,
-        &case_dir.join("build.stdout.log"),
-        &case_dir.join("build.stderr.log"),
-        Duration::from_secs(config.build_timeout_secs.max(1)),
-    )
-    .context("failed to compile test harness with `cargo test --no-run`")?;
+    let target_dir = default_target_dir(config);
+    let build_out = compile_harness_package(
+        &manifest_path,
+        &build_args,
+        &target_dir,
+        &case_dir,
+        config.build_timeout_secs,
+    )?;
 
     if build_out.timed_out {
         return Ok(FunctionResult {
@@ -347,6 +538,56 @@ pub fn run_proptest_harness(
     }
 
     let test_exes = extract_test_executables(&build_out.stdout);
+    execute_test_executables(
+        func,
+        harness,
+        target_mode,
+        &case_dir,
+        &test_exes,
+        config,
+        start,
+    )
+}
+
+fn compile_harness_package(
+    manifest_path: &Path,
+    build_args: &[String],
+    target_dir: &Path,
+    log_dir: &Path,
+    build_timeout_secs: u64,
+) -> Result<ProcessOutput> {
+    let mut build_cmd = Command::new("cargo");
+    build_cmd
+        .arg("test")
+        .arg("--no-run")
+        .arg("--message-format=json")
+        .arg("--manifest-path")
+        .arg(manifest_path)
+        .arg("--target-dir")
+        .arg(target_dir);
+    for arg in build_args {
+        build_cmd.arg(arg);
+    }
+    scrub_secret_env(&mut build_cmd);
+
+    run_with_timeout(
+        build_cmd,
+        &log_dir.join("build.stdout.log"),
+        &log_dir.join("build.stderr.log"),
+        Duration::from_secs(build_timeout_secs.max(1)),
+    )
+    .context("failed to compile test harness with `cargo test --no-run`")
+}
+
+fn execute_test_executables(
+    func: &ChangedFunction,
+    harness: &GeneratedHarness,
+    target_mode: HarnessTargetMode,
+    case_dir: &Path,
+    test_exes: &[PathBuf],
+    config: &RunConfig,
+    start: Instant,
+) -> Result<FunctionResult> {
     if test_exes.is_empty() {
         return Ok(FunctionResult {
             function: func.clone(),
@@ -359,11 +600,10 @@ pub fn run_proptest_harness(
         });
     }
 
-    // Phase B: Execute the compiled test binary directly under the per-function timeout.
     let mut executed_any_test = false;
     for (idx, exe) in test_exes.iter().enumerate() {
         let mut run_cmd = Command::new(exe);
-        run_cmd.current_dir(&case_dir);
+        run_cmd.current_dir(case_dir);
         run_cmd.arg(&harness.test_name);
         if target_mode != HarnessTargetMode::InCrateModule {
             run_cmd.arg("--exact");
@@ -449,6 +689,66 @@ pub fn run_proptest_harness(
     })
 }
 
+fn build_external_manifest(
+    crate_info: Option<&CrateInfo>,
+    target_mode: HarnessTargetMode,
+    case_dir: &Path,
+) -> Result<PathBuf> {
+    let edition = crate_info.map(|c| c.edition.as_str()).unwrap_or("2021");
+    let mut manifest = format!(
+        "[package]\nname = \"refute-harness\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n\n[dependencies]\nproptest = \"1\"\n"
+    );
+
+    if target_mode == HarnessTargetMode::ExternalCrate
+        && let Some(info) = crate_info
+    {
+        let dep_name = info.package_name.replace('-', "_");
+        let path_escaped = escape_toml_str(&info.manifest_dir.to_string_lossy());
+        if dep_name == info.package_name {
+            manifest.push_str(&format!("{dep_name} = {{ path = \"{path_escaped}\" }}\n"));
+        } else {
+            manifest.push_str(&format!(
+                "{dep_name} = {{ package = \"{}\", path = \"{path_escaped}\" }}\n",
+                info.package_name
+            ));
+        }
+        let orig_lock = info.manifest_dir.join("Cargo.lock");
+        if orig_lock.is_file() {
+            let _ = fs::copy(&orig_lock, case_dir.join("Cargo.lock"));
+        }
+    }
+
+    let manifest_path = case_dir.join("Cargo.toml");
+    fs::write(&manifest_path, manifest)?;
+    Ok(manifest_path)
+}
+
+fn prepare_in_crate_copy(info: &CrateInfo, case_dir: &Path) -> Result<PathBuf> {
+    let crate_copy = case_dir.join("crate");
+    copy_dir_filtered(&info.manifest_dir, &crate_copy)?;
+
+    let manifest_path = crate_copy.join("Cargo.toml");
+    let raw_toml = fs::read_to_string(&manifest_path)?;
+    let mut doc: toml::Value = toml::from_str(&raw_toml)?;
+    if let Some(table) = doc.as_table_mut() {
+        table
+            .entry("workspace")
+            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+        resolve_workspace_package_fields(table, info);
+        resolve_and_absolutize_deps(table, info);
+        let dev_deps = table
+            .entry("dev-dependencies")
+            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+        if let Some(dev_table) = dev_deps.as_table_mut() {
+            dev_table
+                .entry("proptest")
+                .or_insert_with(|| toml::Value::String("1".to_string()));
+        }
+    }
+    fs::write(&manifest_path, toml::to_string_pretty(&doc)?)?;
+    Ok(crate_copy)
+}
+
 fn prepare_harness_package(
     func: &ChangedFunction,
     harness: &GeneratedHarness,
@@ -461,29 +761,7 @@ fn prepare_harness_package(
         HarnessTargetMode::ExternalCrate | HarnessTargetMode::StandaloneInline => {
             let tests_dir = case_dir.join("tests");
             fs::create_dir_all(&tests_dir)?;
-
-            let edition = crate_info.map(|c| c.edition.as_str()).unwrap_or("2021");
-            let mut manifest = format!(
-                "[package]\nname = \"refute-harness\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n\n[dependencies]\nproptest = \"1\"\n"
-            );
-
-            if target_mode == HarnessTargetMode::ExternalCrate
-                && let Some(info) = crate_info
-            {
-                let dep_name = info.package_name.replace('-', "_");
-                let path_escaped = escape_toml_str(&info.manifest_dir.to_string_lossy());
-                if dep_name == info.package_name {
-                    manifest.push_str(&format!("{dep_name} = {{ path = \"{path_escaped}\" }}\n"));
-                } else {
-                    manifest.push_str(&format!(
-                        "{dep_name} = {{ package = \"{}\", path = \"{path_escaped}\" }}\n",
-                        info.package_name
-                    ));
-                }
-            }
-
-            let manifest_path = case_dir.join("Cargo.toml");
-            fs::write(&manifest_path, manifest)?;
+            let manifest_path = build_external_manifest(crate_info, target_mode, case_dir)?;
             fs::write(tests_dir.join("harness.rs"), &harness.code)?;
             Ok((
                 manifest_path,
@@ -492,32 +770,9 @@ fn prepare_harness_package(
         }
         HarnessTargetMode::InCrateModule => {
             let info = crate_info.context("InCrateModule mode requires CrateInfo")?;
-            let crate_copy = case_dir.join("crate");
-            copy_dir_filtered(&info.manifest_dir, &crate_copy)?;
-
-            // Rewrite copied Cargo.toml with standalone [workspace], resolved workspace-inherited
-            // fields/dependencies, absolutized path deps, and `proptest = "1"` under [dev-dependencies].
+            let crate_copy = prepare_in_crate_copy(info, case_dir)?;
             let manifest_path = crate_copy.join("Cargo.toml");
-            let raw_toml = fs::read_to_string(&manifest_path)?;
-            let mut doc: toml::Value = toml::from_str(&raw_toml)?;
-            if let Some(table) = doc.as_table_mut() {
-                table
-                    .entry("workspace")
-                    .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
-                resolve_workspace_package_fields(table, info);
-                resolve_and_absolutize_deps(table, info);
-                let dev_deps = table
-                    .entry("dev-dependencies")
-                    .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
-                if let Some(dev_table) = dev_deps.as_table_mut() {
-                    dev_table
-                        .entry("proptest")
-                        .or_insert_with(|| toml::Value::String("1".to_string()));
-                }
-            }
-            fs::write(&manifest_path, toml::to_string_pretty(&doc)?)?;
 
-            // Locate the target source file inside the copied crate and append #[cfg(test)].
             let abs_target = repo_root.join(&func.file_path);
             let rel_inside_crate =
                 abs_target
@@ -821,6 +1076,23 @@ fn extract_test_executables(cargo_json_stdout: &str) -> Vec<PathBuf> {
         }
     }
     exes
+}
+
+fn extract_test_executables_by_name(cargo_json_stdout: &str) -> HashMap<String, PathBuf> {
+    let mut map = HashMap::new();
+    for line in cargo_json_stdout.lines() {
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if val["reason"].as_str() == Some("compiler-artifact")
+            && val["profile"]["test"].as_bool() == Some(true)
+            && let (Some(name), Some(exe)) =
+                (val["target"]["name"].as_str(), val["executable"].as_str())
+        {
+            map.insert(name.to_string(), PathBuf::from(exe));
+        }
+    }
+    map
 }
 
 /// Extracts a shrunk counterexample and panic message from `proptest` test output.
