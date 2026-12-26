@@ -1,0 +1,6 @@
+- id: refute
+  name: refute counterexample check
+  description: Find runtime panic counterexamples in staged Rust functions using diff-scoped property testing.
+  entry: refute --staged --offline
+  language: system
+  pass_filenames: false
