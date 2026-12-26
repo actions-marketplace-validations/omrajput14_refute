@@ -409,3 +409,73 @@ pub fn safe_saturating(a: i32, b: i32) -> i32 {
         );
     }
 }
+
+#[test]
+fn end_to_end_tests_binary_functions_in_dual_lib_bin_crate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"dual_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn lib_ok(x: i32) -> i32 { x.saturating_add(1) }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/main.rs"),
+        "pub fn bin_div(a: i32, b: i32) -> i32 {\n    if b == 0 { 0 } else { a.saturating_div(b) }\n}\nfn main() {}\n",
+    )
+    .unwrap();
+
+    git(repo, &["init"]);
+    git(repo, &["config", "user.email", "test@example.com"]);
+    git(repo, &["config", "user.name", "Refute Test"]);
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+
+    fs::write(
+        repo.join("src/main.rs"),
+        "pub fn bin_div(a: i32, b: i32) -> i32 {\n    a / b\n}\nfn main() {}\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_refute");
+    let target_cache = repo.join("target-cache");
+    let output = Command::new(bin)
+        .args([
+            "--repo",
+            repo.to_str().unwrap(),
+            "--offline",
+            "--format",
+            "json",
+            "--cases",
+            "64",
+            "--target-dir",
+            target_cache.to_str().unwrap(),
+        ])
+        .output()
+        .expect("refute binary should execute");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "expected exit code 1;\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let report: RefuteReport = serde_json::from_slice(&output.stdout).expect("valid JSON report");
+    assert_eq!(report.total_changed_functions, 1);
+    assert_eq!(report.counterexamples_found, 1);
+    assert_eq!(report.errors, 0);
+    assert_eq!(report.results[0].function.name, "bin_div");
+    assert_eq!(
+        report.results[0].status,
+        VerificationStatus::CounterexampleFound
+    );
+}

@@ -24,12 +24,19 @@ pub struct ResolvedDep {
 }
 
 #[derive(Debug, Clone)]
+pub struct BinTarget {
+    pub name: String,
+    pub src_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
 pub struct CrateInfo {
     pub manifest_dir: PathBuf,
     pub package_name: String,
     pub version: String,
     pub edition: String,
     pub has_lib: bool,
+    pub bin_targets: Vec<BinTarget>,
     pub dependencies: Vec<ResolvedDep>,
 }
 
@@ -145,6 +152,28 @@ pub fn discover_crate_for_file(repo_root: &Path, file_path: &str) -> Result<Opti
                     })
                 })
             });
+            let bin_targets: Vec<BinTarget> = pkg["targets"]
+                .as_array()
+                .map(|targets| {
+                    targets
+                        .iter()
+                        .filter_map(|t| {
+                            let is_bin = t["kind"].as_array().is_some_and(|kinds| {
+                                kinds.iter().any(|k| k.as_str() == Some("bin"))
+                            });
+                            if !is_bin {
+                                return None;
+                            }
+                            let name = t["name"].as_str()?.to_string();
+                            let src_path = PathBuf::from(t["src_path"].as_str()?);
+                            Some(BinTarget {
+                                name,
+                                src_path: src_path.canonicalize().unwrap_or(src_path),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let dependencies = pkg["dependencies"]
                 .as_array()
                 .map(|arr| {
@@ -181,6 +210,7 @@ pub fn discover_crate_for_file(repo_root: &Path, file_path: &str) -> Result<Opti
                 version,
                 edition,
                 has_lib,
+                bin_targets,
                 dependencies,
             }));
         }
@@ -189,13 +219,34 @@ pub fn discover_crate_for_file(repo_root: &Path, file_path: &str) -> Result<Opti
     Ok(None)
 }
 
+fn is_binary_file_path(file_path: &str, info: &CrateInfo) -> bool {
+    let normalized = file_path.replace('\\', "/");
+    if normalized == "src/main.rs"
+        || normalized.ends_with("/src/main.rs")
+        || normalized.starts_with("src/bin/")
+        || normalized.contains("/src/bin/")
+    {
+        return true;
+    }
+    info.bin_targets.iter().any(|b| {
+        b.src_path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .ends_with(&normalized)
+    })
+}
+
 /// Determines how a changed function should be compiled and invoked.
 pub fn select_target_mode(
     func: &ChangedFunction,
     crate_info: Option<&CrateInfo>,
 ) -> HarnessTargetMode {
     match crate_info {
-        Some(info) if info.has_lib && func.is_pub => HarnessTargetMode::ExternalCrate,
+        Some(info)
+            if info.has_lib && func.is_pub && !is_binary_file_path(&func.file_path, info) =>
+        {
+            HarnessTargetMode::ExternalCrate
+        }
         Some(_) => HarnessTargetMode::InCrateModule,
         None => HarnessTargetMode::StandaloneInline,
     }
@@ -388,7 +439,7 @@ fn prepare_harness_package(
     target_mode: HarnessTargetMode,
     repo_root: &Path,
     case_dir: &Path,
-) -> Result<(PathBuf, Vec<&'static str>)> {
+) -> Result<(PathBuf, Vec<String>)> {
     match target_mode {
         HarnessTargetMode::ExternalCrate | HarnessTargetMode::StandaloneInline => {
             let tests_dir = case_dir.join("tests");
@@ -417,7 +468,10 @@ fn prepare_harness_package(
             let manifest_path = case_dir.join("Cargo.toml");
             fs::write(&manifest_path, manifest)?;
             fs::write(tests_dir.join("harness.rs"), &harness.code)?;
-            Ok((manifest_path, vec!["--test", "harness"]))
+            Ok((
+                manifest_path,
+                vec!["--test".to_string(), "harness".to_string()],
+            ))
         }
         HarnessTargetMode::InCrateModule => {
             let info = crate_info.context("InCrateModule mode requires CrateInfo")?;
@@ -466,13 +520,30 @@ fn prepare_harness_package(
             );
             fs::write(&copied_source_file, injected)?;
 
-            let args = if info.has_lib {
-                vec!["--lib"]
-            } else {
-                vec!["--bins"]
-            };
+            let args = select_cargo_target_args(info, &abs_target, rel_inside_crate);
             Ok((manifest_path, args))
         }
+    }
+}
+
+fn select_cargo_target_args(
+    info: &CrateInfo,
+    abs_target: &Path,
+    rel_inside_crate: &Path,
+) -> Vec<String> {
+    let canon_target = abs_target
+        .canonicalize()
+        .unwrap_or_else(|_| abs_target.to_path_buf());
+    if let Some(bin) = info.bin_targets.iter().find(|b| b.src_path == canon_target) {
+        return vec!["--bin".to_string(), bin.name.clone()];
+    }
+    if rel_inside_crate == Path::new("src/main.rs") || rel_inside_crate.starts_with("src/bin") {
+        return vec!["--bins".to_string()];
+    }
+    if info.has_lib {
+        vec!["--lib".to_string()]
+    } else {
+        vec!["--bins".to_string()]
     }
 }
 
@@ -1139,5 +1210,50 @@ minimal failing input: a = 0, b = 0
         assert!(repro_generic.contains("let items: Vec<i32> = vec![];"));
         assert!(repro_generic.contains("let _ = pick_first::<i32>(&items);"));
         assert!(syn::parse_file(&repro_generic).is_ok());
+    }
+
+    #[test]
+    fn selects_in_crate_and_bin_flag_for_binary_files_in_dual_crates() {
+        let info = CrateInfo {
+            manifest_dir: PathBuf::from("/tmp/dual"),
+            package_name: "dual".to_string(),
+            version: "0.1.0".to_string(),
+            edition: "2024".to_string(),
+            has_lib: true,
+            bin_targets: vec![BinTarget {
+                name: "dual-cli".to_string(),
+                src_path: PathBuf::from("/tmp/dual/src/main.rs"),
+            }],
+            dependencies: vec![],
+        };
+
+        let mut bin_pub = sample_fn();
+        bin_pub.file_path = "src/main.rs".to_string();
+        assert_eq!(
+            select_target_mode(&bin_pub, Some(&info)),
+            HarnessTargetMode::InCrateModule
+        );
+        assert_eq!(
+            select_cargo_target_args(
+                &info,
+                Path::new("/tmp/dual/src/main.rs"),
+                Path::new("src/main.rs")
+            ),
+            vec!["--bin", "dual-cli"]
+        );
+
+        let lib_pub = sample_fn();
+        assert_eq!(
+            select_target_mode(&lib_pub, Some(&info)),
+            HarnessTargetMode::ExternalCrate
+        );
+        assert_eq!(
+            select_cargo_target_args(
+                &info,
+                Path::new("/tmp/dual/src/lib.rs"),
+                Path::new("src/lib.rs")
+            ),
+            vec!["--lib"]
+        );
     }
 }
