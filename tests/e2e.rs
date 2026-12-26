@@ -479,3 +479,114 @@ fn end_to_end_tests_binary_functions_in_dual_lib_bin_crate() {
         VerificationStatus::CounterexampleFound
     );
 }
+
+#[test]
+fn end_to_end_supports_staged_and_include_untracked_modes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"staged_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub mod unstaged;\npub fn staged_div(a: i32, b: i32) -> i32 { if b == 0 { 0 } else { a.saturating_div(b) } }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/unstaged.rs"),
+        "pub fn unstaged_div(a: i32, b: i32) -> i32 { a.saturating_add(b) }\n",
+    )
+    .unwrap();
+
+    git(repo, &["init"]);
+    git(repo, &["config", "user.email", "test@example.com"]);
+    git(repo, &["config", "user.name", "Refute Test"]);
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+
+    // Stage a panicking change to `staged_div`, then modify `src/unstaged.rs` without staging.
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub mod unstaged;\npub fn staged_div(a: i32, b: i32) -> i32 { a / b }\n",
+    )
+    .unwrap();
+    git(repo, &["add", "src/lib.rs"]);
+
+    fs::write(
+        repo.join("src/unstaged.rs"),
+        "pub fn unstaged_div(a: i32, b: i32) -> i32 { a / b }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/extra.rs"),
+        "pub fn new_untracked_div(x: i32) -> i32 { 10 / x }\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_refute");
+    let target_cache = repo.join("target-cache");
+
+    // 1. `--staged` checks only the staged change (`staged_div`), ignoring unstaged `unstaged_div`.
+    let staged_out = Command::new(bin)
+        .args([
+            "--repo",
+            repo.to_str().unwrap(),
+            "--staged",
+            "--offline",
+            "--format",
+            "json",
+            "--cases",
+            "64",
+            "--target-dir",
+            target_cache.to_str().unwrap(),
+        ])
+        .output()
+        .expect("refute --staged should run");
+    assert_eq!(staged_out.status.code(), Some(1));
+    let staged_report: RefuteReport =
+        serde_json::from_slice(&staged_out.stdout).expect("valid staged JSON");
+    assert_eq!(staged_report.total_changed_functions, 1);
+    assert_eq!(staged_report.results[0].function.name, "staged_div");
+    assert_eq!(
+        staged_report.results[0].status,
+        VerificationStatus::CounterexampleFound
+    );
+
+    // 2. `--include-untracked` picks up `src/extra.rs` alongside working-tree diff.
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub mod unstaged;\npub mod extra;\npub fn staged_div(a: i32, b: i32) -> i32 { a / b }\n",
+    )
+    .unwrap();
+    let untracked_out = Command::new(bin)
+        .args([
+            "--repo",
+            repo.to_str().unwrap(),
+            "--include-untracked",
+            "--offline",
+            "--format",
+            "json",
+            "--cases",
+            "64",
+            "--target-dir",
+            target_cache.to_str().unwrap(),
+        ])
+        .output()
+        .expect("refute --include-untracked should run");
+    assert_eq!(untracked_out.status.code(), Some(1));
+    let untracked_report: RefuteReport =
+        serde_json::from_slice(&untracked_out.stdout).expect("valid untracked JSON");
+    assert!(
+        untracked_report
+            .results
+            .iter()
+            .any(
+                |r| r.function.qualified_path == "staged_pkg::extra::new_untracked_div"
+                    && r.status == VerificationStatus::CounterexampleFound
+            )
+    );
+}

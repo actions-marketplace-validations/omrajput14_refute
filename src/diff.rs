@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
+use std::fs;
 use std::path::Path;
 use std::process::Command;
 
@@ -43,6 +44,106 @@ pub fn run_git_diff(repo_root: &Path, base: Option<&str>, head: Option<&str>) ->
     }
 
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Runs `git diff --cached` in `repo_root` to inspect only staged changes.
+pub fn run_git_diff_staged(repo_root: &Path) -> Result<String> {
+    let output = Command::new("git")
+        .current_dir(repo_root)
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--cached",
+            "--unified=0",
+            "--no-color",
+            "--no-ext-diff",
+        ])
+        .output()
+        .context("failed to execute `git diff --cached`")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "`git diff --cached` failed ({}): {}",
+            output.status,
+            stderr.trim()
+        );
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Reads the staged index blob (`:<path>`) for `--staged` AST line matching.
+pub fn read_git_index_file(repo_root: &Path, rel_path: &str) -> Result<String> {
+    let spec = format!(":{rel_path}");
+    let output = Command::new("git")
+        .current_dir(repo_root)
+        .args(["show", &spec])
+        .output()
+        .with_context(|| format!("failed to execute `git show {spec}`"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "`git show {spec}` failed ({}): {}",
+            output.status,
+            stderr.trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Lists untracked, non-gitignored `.rs` files in `repo_root` and marks all lines as changed.
+pub fn collect_untracked_rust_files(repo_root: &Path) -> Result<Vec<FileDiff>> {
+    let output = Command::new("git")
+        .current_dir(repo_root)
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--",
+            "*.rs",
+        ])
+        .output()
+        .context("failed to execute `git ls-files`")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "`git ls-files` failed ({}): {}",
+            output.status,
+            stderr.trim()
+        );
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut diffs = Vec::new();
+    for rel_path in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let abs = repo_root.join(rel_path);
+        if !abs.is_file() {
+            continue;
+        }
+        let line_count = fs::read_to_string(&abs)
+            .map(|c| c.lines().count().max(1))
+            .unwrap_or(1);
+        diffs.push(FileDiff {
+            path: rel_path.to_string(),
+            changed_lines: (1..=line_count).collect(),
+        });
+    }
+    Ok(diffs)
+}
+
+/// Merges untracked `FileDiff` entries into existing diff results without duplicating paths.
+pub fn merge_file_diffs(mut base: Vec<FileDiff>, extra: Vec<FileDiff>) -> Vec<FileDiff> {
+    for item in extra {
+        if let Some(existing) = base.iter_mut().find(|d| d.path == item.path) {
+            existing.changed_lines.extend(item.changed_lines);
+        } else {
+            base.push(item);
+        }
+    }
+    base
 }
 
 /// Parses a unified diff and returns touched new-file line numbers for `.rs` files.
@@ -248,5 +349,30 @@ diff --git a/src/lib.rs b/src/lib.rs
             parsed[0].changed_lines.iter().copied().collect::<Vec<_>>(),
             vec![3]
         );
+    }
+
+    #[test]
+    fn merges_untracked_file_diffs_without_duplicating_paths() {
+        let base = vec![FileDiff {
+            path: "src/lib.rs".to_string(),
+            changed_lines: BTreeSet::from([2, 3]),
+        }];
+        let extra = vec![
+            FileDiff {
+                path: "src/lib.rs".to_string(),
+                changed_lines: BTreeSet::from([3, 4]),
+            },
+            FileDiff {
+                path: "src/new_mod.rs".to_string(),
+                changed_lines: BTreeSet::from([1, 2]),
+            },
+        ];
+        let merged = merge_file_diffs(base, extra);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(
+            merged[0].changed_lines.iter().copied().collect::<Vec<_>>(),
+            vec![2, 3, 4]
+        );
+        assert_eq!(merged[1].path, "src/new_mod.rs");
     }
 }

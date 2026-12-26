@@ -1,5 +1,8 @@
 use crate::ast::extract_changed_functions;
-use crate::diff::{parse_unified_diff, run_git_diff};
+use crate::diff::{
+    collect_untracked_rust_files, merge_file_diffs, parse_unified_diff, read_git_index_file,
+    run_git_diff, run_git_diff_staged,
+};
 use crate::generator::{
     GeneratorConfig, HarnessPlan, generate_harness, generate_via_template, sanitize_test_name,
 };
@@ -48,6 +51,14 @@ struct Cli {
     /// Read a unified diff from a file instead of invoking `git diff`
     #[arg(long)]
     diff_file: Option<PathBuf>,
+
+    /// Check only staged git changes (`git diff --cached`), ideal for pre-commit hooks
+    #[arg(long, conflicts_with_all = ["base", "head", "diff_file"])]
+    staged: bool,
+
+    /// Also check untracked, non-gitignored `.rs` files in the working tree
+    #[arg(long, conflicts_with = "diff_file")]
+    include_untracked: bool,
 
     /// Output format
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
@@ -141,13 +152,18 @@ fn run() -> Result<bool> {
         .canonicalize()
         .with_context(|| format!("repository path `{}` does not exist", cli.repo.display()))?;
 
-    let diff_text = match &cli.diff_file {
-        Some(path) => fs::read_to_string(path)
+    let diff_text = match (&cli.diff_file, cli.staged) {
+        (Some(path), _) => fs::read_to_string(path)
             .with_context(|| format!("failed to read diff file `{}`", path.display()))?,
-        None => run_git_diff(&repo_root, cli.base.as_deref(), cli.head.as_deref())?,
+        (None, true) => run_git_diff_staged(&repo_root)?,
+        (None, false) => run_git_diff(&repo_root, cli.base.as_deref(), cli.head.as_deref())?,
     };
 
-    let file_diffs = parse_unified_diff(&diff_text);
+    let mut file_diffs = parse_unified_diff(&diff_text);
+    if cli.include_untracked {
+        let untracked = collect_untracked_rust_files(&repo_root)?;
+        file_diffs = merge_file_diffs(file_diffs, untracked);
+    }
     let gen_config = GeneratorConfig {
         offline: cli.offline,
         api_url: cli.llm_url.clone(),
@@ -172,8 +188,14 @@ fn run() -> Result<bool> {
         if !abs_path.is_file() {
             continue;
         }
-        let source = fs::read_to_string(&abs_path)
-            .with_context(|| format!("failed to read `{}`", abs_path.display()))?;
+        let source = if cli.staged {
+            read_git_index_file(&repo_root, &file_diff.path)
+                .or_else(|_| fs::read_to_string(&abs_path))
+                .with_context(|| format!("failed to read `{}`", abs_path.display()))?
+        } else {
+            fs::read_to_string(&abs_path)
+                .with_context(|| format!("failed to read `{}`", abs_path.display()))?
+        };
         let cache_key = abs_path.parent().unwrap_or(&repo_root).to_path_buf();
         let crate_info = match crate_cache.get(&cache_key) {
             Some(cached) => cached.clone(),
