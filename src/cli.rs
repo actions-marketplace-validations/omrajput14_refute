@@ -4,13 +4,17 @@ use crate::diff::{
     run_git_diff, run_git_diff_staged,
 };
 use crate::generator::{
-    GeneratorConfig, HarnessPlan, generate_harness, generate_via_template, sanitize_test_name,
+    GeneratorConfig, HarnessPlan, HarnessTargetMode, generate_harness, generate_via_template,
+    sanitize_test_name,
 };
 use crate::kani::{KaniPlan, generate_kani_harness, run_kani_harness};
 use crate::model::{
     FunctionResult, GeneratorKind, RefuteReport, VerificationBackend, VerificationStatus,
 };
-use crate::report::{to_github_annotations, to_json_pretty, to_markdown_comment, to_text_summary};
+use crate::report::{
+    RegressionCandidate, save_regression_tests, to_github_annotations, to_json_pretty,
+    to_markdown_comment, to_text_summary,
+};
 use crate::runner::{
     CrateInfo, PendingProptest, RunConfig, discover_crate_for_file, run_proptest_batch,
     run_proptest_harness, select_target_mode,
@@ -115,6 +119,15 @@ struct Cli {
     /// Emit GitHub Actions workflow annotations (`::error` / `::warning`) to stderr
     #[arg(long)]
     annotations: bool,
+
+    /// Save compilable counterexample regression tests (defaults to <crate>/tests/refute_regressions.rs)
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "tests/refute_regressions.rs",
+        value_name = "PATH"
+    )]
+    save_tests: Option<PathBuf>,
 }
 
 pub fn run_cli() -> ExitCode {
@@ -357,6 +370,48 @@ fn run() -> Result<bool> {
 
     if cli.annotations {
         eprint!("{}", to_github_annotations(&report));
+    }
+
+    if let Some(save_path) = &cli.save_tests {
+        let candidates: Vec<RegressionCandidate<'_>> = report
+            .results
+            .iter()
+            .map(|result| {
+                let abs_path = repo_root.join(&result.function.file_path);
+                let cache_key = abs_path.parent().unwrap_or(&repo_root).to_path_buf();
+                let crate_info = crate_cache.get(&cache_key).and_then(|c| c.as_ref());
+                let is_external_crate = select_target_mode(&result.function, crate_info)
+                    == HarnessTargetMode::ExternalCrate;
+                RegressionCandidate {
+                    result,
+                    crate_manifest_dir: crate_info.map(|c| c.manifest_dir.clone()),
+                    is_external_crate,
+                }
+            })
+            .collect();
+        let saved = save_regression_tests(&candidates, &repo_root, save_path)?;
+        if saved.tests_added > 0 {
+            let paths: Vec<String> = saved
+                .files_written
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            eprintln!(
+                "refute: saved {} regression test(s) to {}",
+                saved.tests_added,
+                paths.join(", ")
+            );
+        } else if saved.tests_skipped_existing > 0 {
+            eprintln!(
+                "refute: {} regression test(s) already present",
+                saved.tests_skipped_existing
+            );
+        } else if saved.tests_skipped_non_external > 0 {
+            eprintln!(
+                "refute: skipped {} non-public or shrunk counterexample(s) that cannot be saved automatically",
+                saved.tests_skipped_non_external
+            );
+        }
     }
 
     let should_fail =

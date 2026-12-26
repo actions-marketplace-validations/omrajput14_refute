@@ -590,3 +590,99 @@ fn end_to_end_supports_staged_and_include_untracked_modes() {
             )
     );
 }
+
+#[test]
+fn end_to_end_saves_and_compiles_regression_tests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"reg_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub mod a { pub fn divide(x: i32) -> i32 { x } }\npub mod b { pub fn divide(x: i32) -> i32 { x } }\nfn secret(x: i32) -> i32 { x }\n",
+    )
+    .unwrap();
+
+    git(repo, &["init"]);
+    git(repo, &["config", "user.email", "test@example.com"]);
+    git(repo, &["config", "user.name", "Refute Test"]);
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub mod a { pub fn divide(x: i32) -> i32 { 10 / x } }\npub mod b { pub fn divide(x: i32) -> i32 { 20 / x } }\nfn secret(x: i32) -> i32 { 30 / x }\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_refute");
+    let target_cache = repo.join("target-cache");
+    let out = Command::new(bin)
+        .args([
+            "--repo",
+            repo.to_str().unwrap(),
+            "--offline",
+            "--save-tests",
+            "--annotations",
+            "--format",
+            "json",
+            "--cases",
+            "64",
+            "--target-dir",
+            target_cache.to_str().unwrap(),
+        ])
+        .output()
+        .expect("refute --save-tests should run");
+
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("::error file=src/lib.rs"));
+    assert!(stderr.contains("saved 2 regression test(s)"));
+
+    let regressions_path = repo.join("tests/refute_regressions.rs");
+    let saved = fs::read_to_string(&regressions_path).expect("refute_regressions.rs should exist");
+    assert!(saved.contains("fn refute_regression_reg_pkg_a_divide()"));
+    assert!(saved.contains("fn refute_regression_reg_pkg_b_divide()"));
+    assert!(!saved.contains("refute_regression_reg_pkg_secret"));
+
+    // Generated tests must compile and fail on the planted panics.
+    let failing_test = Command::new("cargo")
+        .current_dir(repo)
+        .env("CARGO_TARGET_DIR", &target_cache)
+        .args(["test", "--test", "refute_regressions"])
+        .output()
+        .expect("cargo test --test refute_regressions should run");
+    assert!(
+        !failing_test.status.success(),
+        "saved regression tests should fail while the bugs exist"
+    );
+    let test_stdout = String::from_utf8_lossy(&failing_test.stdout);
+    assert!(
+        test_stdout.contains("2 failed"),
+        "expected 2 failing regression tests, got:\n{test_stdout}"
+    );
+
+    // Fixing both bugs must make the generated regression tests compile and pass.
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub mod a { pub fn divide(x: i32) -> i32 { if x == 0 { 0 } else { 10 / x } } }\npub mod b { pub fn divide(x: i32) -> i32 { if x == 0 { 0 } else { 20 / x } } }\nfn secret(x: i32) -> i32 { 30 / x }\n",
+    )
+    .unwrap();
+    let passing_test = Command::new("cargo")
+        .current_dir(repo)
+        .env("CARGO_TARGET_DIR", &target_cache)
+        .args(["test", "--test", "refute_regressions"])
+        .output()
+        .expect("cargo test --test refute_regressions should pass after fix");
+    assert!(
+        passing_test.status.success(),
+        "expected regression tests to pass after fix:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&passing_test.stdout),
+        String::from_utf8_lossy(&passing_test.stderr)
+    );
+}
