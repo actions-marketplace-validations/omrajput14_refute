@@ -192,6 +192,7 @@ fn run() -> Result<bool> {
         timeout_secs: cli.timeout,
         build_timeout_secs: cli.build_timeout,
         target_dir: cli.target_dir.clone(),
+        seed: None,
     };
 
     let scratch = tempfile::tempdir().context("failed to create temporary scratch directory")?;

@@ -1,10 +1,12 @@
-use crate::model::{FunctionResult, RefuteReport, VerificationStatus};
+use crate::model::{FunctionResult, RefuteReport, VerificationBackend, VerificationStatus};
 use anyhow::{Context, Result};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const PR_COMMENT_MARKER: &str = "<!-- refute-pr-comment -->";
+const SARIF_SCHEMA: &str = "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json";
 
 pub fn to_json_pretty(report: &RefuteReport) -> Result<String> {
     Ok(serde_json::to_string_pretty(report)?)
@@ -41,6 +43,9 @@ pub fn to_markdown_comment(report: &RefuteReport) -> String {
         report.skipped,
         report.errors
     ));
+    if let Some(seed) = report.seed {
+        out.push_str(&format!("Seed: `{seed}`\n\n"));
+    }
 
     for item in &report.results {
         let status_badge = match item.status {
@@ -298,6 +303,9 @@ pub fn to_text_summary(report: &RefuteReport) -> String {
         report.errors,
     ));
     out.push_str(&format!("Note: {}\n", report.disclaimer));
+    if let Some(seed) = report.seed {
+        out.push_str(&format!("Seed: {seed}\n"));
+    }
 
     for item in &report.results {
         let label = match item.status {
@@ -333,6 +341,140 @@ pub fn to_text_summary(report: &RefuteReport) -> String {
     }
 
     out
+}
+
+pub fn to_sarif_json(report: &RefuteReport) -> Result<String> {
+    let mut rules: BTreeMap<&'static str, Value> = BTreeMap::new();
+    let mut results = Vec::new();
+
+    for item in &report.results {
+        let (rule_id, rule_name, short_desc, level) = match item.status {
+            VerificationStatus::CounterexampleFound => match item.backend {
+                VerificationBackend::Proptest => (
+                    "refute/proptest-counterexample",
+                    "Proptest Counterexample",
+                    "Diff-scoped property test found a panicking input",
+                    "error",
+                ),
+                VerificationBackend::Kani => (
+                    "refute/kani-counterexample",
+                    "Kani Counterexample",
+                    "Kani bounded model checker found a failing input",
+                    "error",
+                ),
+            },
+            VerificationStatus::TimedOut => (
+                "refute/verification-timeout",
+                "Verification Timeout",
+                "Verification exceeded configured execution or build timeout",
+                "warning",
+            ),
+            VerificationStatus::Error => (
+                "refute/verification-error",
+                "Verification Error",
+                "Verification harness failed to compile or execute",
+                "warning",
+            ),
+            VerificationStatus::PassedBounded | VerificationStatus::Skipped => continue,
+        };
+
+        rules.entry(rule_id).or_insert_with(|| {
+            json!({
+                "id": rule_id,
+                "name": rule_name,
+                "shortDescription": { "text": short_desc },
+                "defaultConfiguration": { "level": level },
+                "properties": {
+                    "tags": ["correctness", "panic", "rust", "refute"]
+                }
+            })
+        });
+
+        let mut msg = match &item.counterexample {
+            Some(ce) => {
+                let mut m = format!(
+                    "Counterexample for `{}` ({}): {}",
+                    item.function.qualified_path,
+                    item.backend.as_str(),
+                    ce.failing_input
+                );
+                if let Some(panic_msg) = &ce.panic_message {
+                    m.push_str(&format!(" | Panic: {panic_msg}"));
+                }
+                m
+            }
+            None => format!(
+                "{} for `{}` ({}): {}",
+                rule_name,
+                item.function.qualified_path,
+                item.backend.as_str(),
+                item.message.as_deref().unwrap_or("no detail")
+            ),
+        };
+        if let Some(seed) = report.seed {
+            msg.push_str(&format!(" [seed: {seed}]"));
+        }
+
+        let uri = item
+            .function
+            .file_path
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_string();
+        let start_line = item.function.start_line.max(1);
+        let end_line = item.function.end_line.max(start_line).max(1);
+
+        let mut properties = Map::new();
+        properties.insert("backend".to_string(), json!(item.backend.as_str()));
+        properties.insert(
+            "qualified_path".to_string(),
+            json!(item.function.qualified_path),
+        );
+        if let Some(ce) = &item.counterexample {
+            properties.insert("failing_input".to_string(), json!(ce.failing_input));
+            properties.insert("reproduction_test".to_string(), json!(ce.reproduction_test));
+        }
+        if let Some(seed) = report.seed {
+            properties.insert("seed".to_string(), json!(seed));
+        }
+
+        results.push(json!({
+            "ruleId": rule_id,
+            "level": level,
+            "message": { "text": msg },
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": {
+                        "uri": uri,
+                        "uriBaseId": "%SRCROOT%"
+                    },
+                    "region": {
+                        "startLine": start_line,
+                        "endLine": end_line
+                    }
+                }
+            }],
+            "properties": properties
+        }));
+    }
+
+    let sarif = json!({
+        "$schema": SARIF_SCHEMA,
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "refute",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "informationUri": "https://github.com/omrajput14/refute",
+                    "rules": rules.into_values().collect::<Vec<_>>()
+                }
+            },
+            "results": results
+        }]
+    });
+
+    Ok(serde_json::to_string_pretty(&sarif)?)
 }
 
 #[cfg(test)]
@@ -595,5 +737,123 @@ mod tests {
         assert_eq!(second.tests_added, 0);
         assert_eq!(second.tests_skipped_existing, 2);
         assert!(second.files_written.is_empty());
+    }
+
+    #[test]
+    fn renders_sarif_2_1_0_and_preserves_seed_round_trip() {
+        let make_item = |status, backend, ce, msg: Option<&str>| FunctionResult {
+            function: ChangedFunction {
+                name: "divide".to_string(),
+                qualified_path: "demo::divide".to_string(),
+                module_path: vec![],
+                impl_type: None,
+                is_pub: true,
+                is_async: false,
+                is_unsafe: false,
+                has_generics: false,
+                file_path: "./src\\lib.rs".to_string(),
+                start_line: 4,
+                end_line: 8,
+                signature: "pub fn divide(a: i32, b: i32) -> i32".to_string(),
+                params: vec![],
+                return_type: Some("i32".to_string()),
+                impl_has_default: None,
+                impl_unit_variants: vec![],
+                source: String::new(),
+            },
+            status,
+            backend,
+            harness: None,
+            counterexample: ce,
+            duration_ms: 12,
+            message: msg.map(|s| s.to_string()),
+        };
+
+        let report = RefuteReport::from_results(
+            Some("main".to_string()),
+            Some("HEAD".to_string()),
+            vec![
+                make_item(
+                    VerificationStatus::CounterexampleFound,
+                    VerificationBackend::Proptest,
+                    Some(Counterexample {
+                        failing_input: "a = 1, b = 0".to_string(),
+                        panic_message: Some("attempt to divide by zero".to_string()),
+                        reproduction_test: "#[test]\nfn t() {}".to_string(),
+                    }),
+                    None,
+                ),
+                make_item(
+                    VerificationStatus::CounterexampleFound,
+                    VerificationBackend::Kani,
+                    Some(Counterexample {
+                        failing_input: "b = 0".to_string(),
+                        panic_message: Some("division by zero".to_string()),
+                        reproduction_test: "#[test]\nfn tk() {}".to_string(),
+                    }),
+                    None,
+                ),
+                make_item(
+                    VerificationStatus::TimedOut,
+                    VerificationBackend::Proptest,
+                    None,
+                    Some("exceeded 60s"),
+                ),
+                make_item(
+                    VerificationStatus::Error,
+                    VerificationBackend::Proptest,
+                    None,
+                    Some("compile error"),
+                ),
+                make_item(
+                    VerificationStatus::PassedBounded,
+                    VerificationBackend::Proptest,
+                    None,
+                    None,
+                ),
+                make_item(
+                    VerificationStatus::Skipped,
+                    VerificationBackend::Proptest,
+                    None,
+                    Some("unsupported"),
+                ),
+            ],
+        )
+        .with_seed(Some(98765));
+
+        assert!(to_text_summary(&report).contains("Seed: 98765"));
+        assert!(to_markdown_comment(&report).contains("Seed: `98765`"));
+
+        let sarif_text = to_sarif_json(&report).unwrap();
+        let sarif: Value = serde_json::from_str(&sarif_text).unwrap();
+        assert_eq!(sarif["version"], "2.1.0");
+        assert_eq!(sarif["runs"][0]["tool"]["driver"]["name"], "refute");
+        let rules = sarif["runs"][0]["tool"]["driver"]["rules"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rules.len(), 4);
+        let results = sarif["runs"][0]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0]["ruleId"], "refute/proptest-counterexample");
+        assert_eq!(results[0]["level"], "error");
+        assert_eq!(
+            results[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            "src/lib.rs"
+        );
+        assert_eq!(
+            results[0]["locations"][0]["physicalLocation"]["region"]["startLine"],
+            4
+        );
+        assert_eq!(results[0]["properties"]["seed"], 98765);
+        assert_eq!(results[1]["ruleId"], "refute/kani-counterexample");
+        assert_eq!(results[2]["ruleId"], "refute/verification-timeout");
+        assert_eq!(results[3]["ruleId"], "refute/verification-error");
+
+        // Legacy JSON without `seed` must still deserialize cleanly.
+        let legacy = to_json_pretty(&report)
+            .unwrap()
+            .replace("  \"seed\": 98765,\n", "");
+        let parsed: RefuteReport = serde_json::from_str(&legacy).unwrap();
+        assert_eq!(parsed.seed, None);
     }
 }

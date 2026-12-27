@@ -46,6 +46,7 @@ pub struct RunConfig {
     pub timeout_secs: u64,
     pub build_timeout_secs: u64,
     pub target_dir: Option<PathBuf>,
+    pub seed: Option<u64>,
 }
 
 impl Default for RunConfig {
@@ -54,6 +55,7 @@ impl Default for RunConfig {
             timeout_secs: 60,
             build_timeout_secs: 180,
             target_dir: None,
+            seed: None,
         }
     }
 }
@@ -623,6 +625,9 @@ fn execute_test_executables(
         }
         run_cmd.arg("--nocapture");
         apply_strict_test_env(&mut run_cmd);
+        if let Some(seed) = config.seed {
+            run_cmd.env("PROPTEST_RNG_SEED", seed.to_string());
+        }
 
         let run_out = run_with_timeout(
             run_cmd,

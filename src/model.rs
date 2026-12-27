@@ -120,6 +120,8 @@ pub struct RefuteReport {
     pub base_ref: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
     pub total_changed_functions: usize,
     pub counterexamples_found: usize,
     pub passed_bounded: usize,
@@ -156,6 +158,7 @@ impl RefuteReport {
             disclaimer: BOUNDED_DISCLAIMER.to_string(),
             base_ref,
             head_ref,
+            seed: None,
             total_changed_functions: results.len(),
             counterexamples_found,
             passed_bounded,
@@ -164,6 +167,11 @@ impl RefuteReport {
             errors,
             results,
         }
+    }
+
+    pub fn with_seed(mut self, seed: Option<u64>) -> Self {
+        self.seed = seed;
+        self
     }
 
     pub fn has_failures(&self) -> bool {
