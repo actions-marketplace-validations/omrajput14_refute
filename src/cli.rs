@@ -1,4 +1,5 @@
 use crate::ast::extract_changed_functions;
+use crate::config::{RefuteConfig, load_config};
 use crate::diff::{
     collect_untracked_rust_files, merge_file_diffs, parse_unified_diff, read_git_index_file,
     run_git_diff, run_git_diff_staged,
@@ -13,7 +14,7 @@ use crate::model::{
 };
 use crate::report::{
     RegressionCandidate, save_regression_tests, to_github_annotations, to_json_pretty,
-    to_markdown_comment, to_text_summary,
+    to_markdown_comment, to_sarif_json, to_text_summary,
 };
 use crate::runner::{
     CrateInfo, PendingProptest, RunConfig, discover_crate_for_file, run_proptest_batch,
@@ -72,17 +73,29 @@ struct Cli {
     #[arg(long)]
     markdown_out: Option<PathBuf>,
 
-    /// Per-function test execution timeout in seconds (excludes compilation)
-    #[arg(long, default_value_t = 60)]
-    timeout: u64,
+    /// Optional file path to also write a SARIF 2.1.0 report
+    #[arg(long)]
+    sarif_out: Option<PathBuf>,
 
-    /// Harness compilation timeout in seconds
-    #[arg(long, default_value_t = 180)]
-    build_timeout: u64,
+    /// Path to a `.refute.toml` configuration file (auto-detected at `<repo>/.refute.toml`)
+    #[arg(long)]
+    config: Option<PathBuf>,
 
-    /// Number of proptest cases per function
-    #[arg(long, default_value_t = 256)]
-    cases: u32,
+    /// Per-function test execution timeout in seconds (excludes compilation) [default: 60]
+    #[arg(long)]
+    timeout: Option<u64>,
+
+    /// Harness compilation timeout in seconds [default: 180]
+    #[arg(long)]
+    build_timeout: Option<u64>,
+
+    /// Number of proptest cases per function [default: 256]
+    #[arg(long)]
+    cases: Option<u32>,
+
+    /// Fixed RNG seed for deterministic `proptest` execution
+    #[arg(long)]
+    seed: Option<u64>,
 
     /// Skip LLM calls and use the deterministic panic-hunting template generator
     #[arg(long)]
@@ -169,6 +182,21 @@ fn run() -> Result<bool> {
         .canonicalize()
         .with_context(|| format!("repository path `{}` does not exist", cli.repo.display()))?;
 
+    let loaded_config = load_config(&repo_root, cli.config.as_deref())?;
+    let cfg = loaded_config
+        .as_ref()
+        .map(|(_, c)| c.clone())
+        .unwrap_or_else(RefuteConfig::default);
+
+    let effective_timeout = cli.timeout.or(cfg.timeout).unwrap_or(60);
+    let effective_build_timeout = cli.build_timeout.or(cfg.build_timeout).unwrap_or(180);
+    let effective_cases = cli.cases.or(cfg.cases).unwrap_or(256);
+    let effective_offline = cli.offline || cfg.offline.unwrap_or(false);
+    let effective_kani = cli.kani || cfg.kani.unwrap_or(false);
+    let effective_fail_on_error = cli.fail_on_error || cfg.fail_on_error.unwrap_or(false);
+    let effective_annotations = cli.annotations || cfg.annotations.unwrap_or(false);
+    let effective_seed = cli.seed.or(cfg.seed);
+
     let diff_text = match (&cli.diff_file, cli.staged) {
         (Some(path), _) => fs::read_to_string(path)
             .with_context(|| format!("failed to read diff file `{}`", path.display()))?,
@@ -182,17 +210,17 @@ fn run() -> Result<bool> {
         file_diffs = merge_file_diffs(file_diffs, untracked);
     }
     let gen_config = GeneratorConfig {
-        offline: cli.offline,
+        offline: effective_offline,
         api_url: cli.llm_url.clone(),
         api_key: cli.llm_api_key.clone(),
         model: cli.llm_model.clone(),
-        cases: cli.cases,
+        cases: effective_cases,
     };
     let run_config = RunConfig {
-        timeout_secs: cli.timeout,
-        build_timeout_secs: cli.build_timeout,
+        timeout_secs: effective_timeout,
+        build_timeout_secs: effective_build_timeout,
         target_dir: cli.target_dir.clone(),
-        seed: None,
+        seed: effective_seed,
     };
 
     let scratch = tempfile::tempdir().context("failed to create temporary scratch directory")?;
@@ -202,6 +230,9 @@ fn run() -> Result<bool> {
     let mut pending_indices: Vec<usize> = Vec::new();
 
     for file_diff in &file_diffs {
+        if cfg.is_file_excluded(&file_diff.path) {
+            continue;
+        }
         let abs_path = repo_root.join(&file_diff.path);
         if !abs_path.is_file() {
             continue;
@@ -233,6 +264,18 @@ fn run() -> Result<bool> {
         )?;
 
         for func in changed_fns {
+            if cfg.is_function_excluded(&func.name, &func.qualified_path) {
+                results.push(Some(FunctionResult {
+                    function: func,
+                    status: VerificationStatus::Skipped,
+                    backend: VerificationBackend::Proptest,
+                    harness: None,
+                    counterexample: None,
+                    duration_ms: 0,
+                    message: Some("excluded by .refute.toml".to_string()),
+                }));
+                continue;
+            }
             if cli.list_only {
                 results.push(Some(FunctionResult {
                     function: func,
@@ -283,7 +326,7 @@ fn run() -> Result<bool> {
                 }
             }
 
-            if cli.kani {
+            if effective_kani {
                 match generate_kani_harness(&func, target_mode) {
                     KaniPlan::Ready(kani_harness) => {
                         let kani_res = run_kani_harness(
@@ -354,13 +397,21 @@ fn run() -> Result<bool> {
     }
 
     let final_results: Vec<FunctionResult> = results.into_iter().flatten().collect();
-    let report = RefuteReport::from_results(cli.base, cli.head, final_results);
+    let report =
+        RefuteReport::from_results(cli.base, cli.head, final_results).with_seed(effective_seed);
     if let Some(md_path) = &cli.markdown_out {
         if let Some(parent) = md_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
         fs::write(md_path, to_markdown_comment(&report))
             .with_context(|| format!("failed to write markdown output `{}`", md_path.display()))?;
+    }
+    if let Some(sarif_path) = &cli.sarif_out {
+        if let Some(parent) = sarif_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(sarif_path, to_sarif_json(&report)?)
+            .with_context(|| format!("failed to write SARIF output `{}`", sarif_path.display()))?;
     }
 
     match cli.format {
@@ -369,7 +420,7 @@ fn run() -> Result<bool> {
         OutputFormat::Markdown => print!("{}", to_markdown_comment(&report)),
     }
 
-    if cli.annotations {
+    if effective_annotations {
         eprint!("{}", to_github_annotations(&report));
     }
 
@@ -416,7 +467,7 @@ fn run() -> Result<bool> {
     }
 
     let should_fail =
-        report.has_failures() || (cli.fail_on_error && report.has_errors_or_timeouts());
+        report.has_failures() || (effective_fail_on_error && report.has_errors_or_timeouts());
     Ok(should_fail)
 }
 
