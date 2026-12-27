@@ -329,7 +329,7 @@ runs:
                   tool: {
                     driver: {
                       name: "refute",
-                      version: "0.1.0",
+                      version: "0.2.0",
                       informationUri: "https://github.com/omrajput14/refute",
                       rules: []
                     }

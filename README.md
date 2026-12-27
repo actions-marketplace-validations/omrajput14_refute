@@ -23,7 +23,7 @@ refute init --force
 refute init --workflow-only
 ```
 
-Or add `omrajput14/refute@v0.1.0` (or `@main` for the latest development branch) manually to `.github/workflows/refute.yml`. On tagged `v*` releases, the action downloads a SHA-256-verified prebuilt binary tarball/zip when available and falls back to `cargo build --release --locked` automatically. It caches Cargo/`proptest` artifacts, emits inline GitHub workflow annotations (`::error` / `::warning`) on PR diff lines, writes a job step summary, and posts or updates a sticky PR comment with counterexamples and copy-pasteable regression tests:
+Or add `omrajput14/refute@v0.2.0` (or `@main` for the latest development branch) manually to `.github/workflows/refute.yml`. On tagged `v*` releases, the action downloads a SHA-256-verified prebuilt binary tarball/zip when available and falls back to `cargo build --release --locked` automatically. It caches Cargo/`proptest` artifacts, emits inline GitHub workflow annotations (`::error` / `::warning`) on PR diff lines, writes a job step summary, and posts or updates a sticky PR comment with counterexamples and copy-pasteable regression tests:
 
 ```yaml
 name: refute
@@ -45,7 +45,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: omrajput14/refute@v0.1.0
+      - uses: omrajput14/refute@v0.2.0
         with:
           offline: "true" # or omit and pass llm-api-key: ${{ secrets.OPENAI_API_KEY }}
 ```
@@ -141,7 +141,7 @@ Use with [`pre-commit`](https://pre-commit.com/) via `.pre-commit-hooks.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/omrajput14/refute
-    rev: v0.1.0
+    rev: v0.2.0
     hooks:
       - id: refute
 ```
