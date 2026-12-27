@@ -18,17 +18,17 @@ inputs:
     required: false
     default: "HEAD"
   timeout:
-    description: "Per-function test execution timeout in seconds (excludes compilation)"
+    description: "Per-function test execution timeout in seconds (overrides .refute.toml; CLI default: 60)"
     required: false
-    default: "60"
+    default: ""
   build-timeout:
-    description: "Harness compilation timeout in seconds"
+    description: "Harness compilation timeout in seconds (overrides .refute.toml; CLI default: 180)"
     required: false
-    default: "180"
+    default: ""
   cases:
-    description: "Number of proptest cases per function"
+    description: "Number of proptest cases per function (overrides .refute.toml; CLI default: 256)"
     required: false
-    default: "256"
+    default: ""
   offline:
     description: "Skip LLM calls and use the deterministic panic-hunting template generator"
     required: false
@@ -115,7 +115,7 @@ runs:
     - name: Cache compiled refute binary
       uses: actions/cache@v4
       with:
-        path: ${{ runner.temp }}/refute-cli-target/release
+        path: ${{ runner.temp }}/refute-bin
         key: refute-bin-${{ steps.cli-key.outputs.hash }}
 
     - name: Cache proptest verification artifacts
@@ -135,7 +135,7 @@ runs:
         RUNNER_TEMP_DIR: ${{ runner.temp }}
       run: |
         set -euo pipefail
-        BIN_DIR="$RUNNER_TEMP_DIR/refute-cli-target/release"
+        BIN_DIR="$RUNNER_TEMP_DIR/refute-bin"
         BIN="$BIN_DIR/refute"
         if [ -x "$BIN" ] || [ -x "$BIN_DIR/refute.exe" ]; then
           exit 0
@@ -170,7 +170,7 @@ runs:
 
         if curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}" \
            && curl -fsSL "${BASE_URL}/checksums.txt" -o "${TMP_DIR}/checksums.txt"; then
-          MATCH=$(grep -E "  ${ASSET}\$" "${TMP_DIR}/checksums.txt" || grep -E " ${ASSET}\$" "${TMP_DIR}/checksums.txt" || true)
+          MATCH=$(awk -v asset="$ASSET" '$2 == asset { print; exit }' "${TMP_DIR}/checksums.txt")
           if [ -z "$MATCH" ]; then
             echo "refute warning: checksum entry for ${ASSET} not found; falling back to source build."
             exit 0
@@ -212,12 +212,19 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
         RUNNER_TEMP_DIR: ${{ runner.temp }}
       run: |
-        BIN_DIR="$RUNNER_TEMP_DIR/refute-cli-target/release"
+        BIN_DIR="$RUNNER_TEMP_DIR/refute-bin"
         if [ ! -x "$BIN_DIR/refute" ] && [ ! -x "$BIN_DIR/refute.exe" ]; then
           cargo build --release --locked \
             --manifest-path "$ACTION_PATH/Cargo.toml" \
             --target-dir "$RUNNER_TEMP_DIR/refute-cli-target" \
             --bin refute
+          mkdir -p "$BIN_DIR"
+          if [ -f "$RUNNER_TEMP_DIR/refute-cli-target/release/refute.exe" ]; then
+            cp "$RUNNER_TEMP_DIR/refute-cli-target/release/refute.exe" "$BIN_DIR/refute.exe"
+          else
+            cp "$RUNNER_TEMP_DIR/refute-cli-target/release/refute" "$BIN_DIR/refute"
+            chmod +x "$BIN_DIR/refute"
+          fi
         fi
 
     - name: Run refute
@@ -242,7 +249,7 @@ runs:
         GH_BASE_REF: ${{ github.base_ref }}
         GH_EVENT_BEFORE: ${{ github.event.before }}
       run: |
-        BIN_DIR="$RUNNER_TEMP_DIR/refute-cli-target/release"
+        BIN_DIR="$RUNNER_TEMP_DIR/refute-bin"
         if [ -x "$BIN_DIR/refute" ]; then
           BIN="$BIN_DIR/refute"
         else
@@ -287,7 +294,8 @@ runs:
           echo "::warning::Base ref '$BASE_REF' or head ref '$INPUT_HEAD_REF' is unavailable (shallow checkout or initial commit). Skipping diff check; use 'fetch-depth: 0' in actions/checkout for full diff support."
           node -e '
             const fs = require("fs");
-            const [reportPath, mdPath, baseRef, headRef] = process.argv.slice(1);
+            const path = require("path");
+            const [reportPath, mdPath, sarifPath, baseRef, headRef] = process.argv.slice(1);
             const disclaimer = "Bounded property checks only; passing checks do not prove the absence of bugs.";
             const report = {
               schema_version: "0.1",
@@ -312,7 +320,26 @@ runs:
               `*${disclaimer}*`
             ].join("\n") + "\n";
             fs.writeFileSync(mdPath, md);
-          ' "$REPORT_JSON" "$COMMENT_MD" "$BASE_REF" "$INPUT_HEAD_REF"
+            if (sarifPath) {
+              fs.mkdirSync(path.dirname(sarifPath), { recursive: true });
+              const sarif = {
+                $schema: "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
+                version: "2.1.0",
+                runs: [{
+                  tool: {
+                    driver: {
+                      name: "refute",
+                      version: "0.1.0",
+                      informationUri: "https://github.com/omrajput14/refute",
+                      rules: []
+                    }
+                  },
+                  results: []
+                }]
+              };
+              fs.writeFileSync(sarifPath, JSON.stringify(sarif, null, 2) + "\n");
+            }
+          ' "$REPORT_JSON" "$COMMENT_MD" "$INPUT_SARIF_OUT" "$BASE_REF" "$INPUT_HEAD_REF"
           REPORT_PARSED="true"
         else
           ARGS=(
@@ -321,12 +348,19 @@ runs:
             --head "$INPUT_HEAD_REF"
             --format json
             --markdown-out "$COMMENT_MD"
-            --timeout "$INPUT_TIMEOUT"
-            --build-timeout "$INPUT_BUILD_TIMEOUT"
-            --cases "$INPUT_CASES"
             --target-dir "$RUNNER_TEMP_DIR/refute-target-cache"
             --annotations
           )
+
+          if [ -n "$INPUT_TIMEOUT" ]; then
+            ARGS+=(--timeout "$INPUT_TIMEOUT")
+          fi
+          if [ -n "$INPUT_BUILD_TIMEOUT" ]; then
+            ARGS+=(--build-timeout "$INPUT_BUILD_TIMEOUT")
+          fi
+          if [ -n "$INPUT_CASES" ]; then
+            ARGS+=(--cases "$INPUT_CASES")
+          fi
 
           if [ "$INPUT_OFFLINE" = "true" ]; then
             ARGS+=(--offline)

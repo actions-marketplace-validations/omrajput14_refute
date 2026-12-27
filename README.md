@@ -69,9 +69,9 @@ jobs:
 | `repo` | No | `.` | Path to the Rust repository root |
 | `base-ref` | No | `""` | Base git ref to diff from (defaults to `origin/<PR base>` on `pull_request`, event `before` SHA on `push`, or `HEAD~1`) |
 | `head-ref` | No | `HEAD` | Head git ref to diff to |
-| `timeout` | No | `60` | Per-function test execution timeout in seconds (excludes compilation) |
-| `build-timeout` | No | `180` | Harness compilation timeout in seconds |
-| `cases` | No | `256` | Number of `proptest` cases per function |
+| `timeout` | No | `""` | Per-function test execution timeout in seconds (overrides `.refute.toml`; CLI default: `60`) |
+| `build-timeout` | No | `""` | Harness compilation timeout in seconds (overrides `.refute.toml`; CLI default: `180`) |
+| `cases` | No | `""` | Number of `proptest` cases per function (overrides `.refute.toml`; CLI default: `256`) |
 | `offline` | No | `false` | Skip LLM calls and use the deterministic panic-hunting template generator |
 | `kani` | No | `false` | Also run Kani bounded model checking on eligible changed functions (requires `cargo-kani`; skips gracefully if unavailable) |
 | `llm-url` | No | `""` | OpenAI-compatible chat completions API URL |
@@ -148,7 +148,7 @@ repos:
 
 ### Configuration (`.refute.toml`)
 
-`refute` automatically loads `.refute.toml` from the repository root (or an explicit path via `--config <PATH>`). Precedence is **CLI flags > `.refute.toml` > built-in defaults**:
+`refute` automatically loads `.refute.toml` from the repository root (or an explicit path via `--config <PATH>`). Precedence is **CLI flags > `.refute.toml` > built-in defaults**. Boolean flags accept `=false` to override config values (for example, `--offline=false`, `--kani=false`, `--fail-on-error=false`, `--annotations=false`):
 
 ```toml
 cases = 256
