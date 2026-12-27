@@ -64,11 +64,11 @@ jobs:
             target: aarch64-unknown-linux-musl
             asset: refute-linux-aarch64.tar.gz
             archive: tar
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             asset: refute-macos-aarch64.tar.gz
             archive: tar
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
             asset: refute-macos-x86_64.tar.gz
             archive: tar
