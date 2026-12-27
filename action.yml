@@ -1,4 +1,4 @@
-name: "refute"
+name: "refute Rust Counterexample Finder"
 description: "Find counterexamples in changed Rust functions using diff-scoped property testing"
 branding:
   icon: "shield"
@@ -329,7 +329,7 @@ runs:
                   tool: {
                     driver: {
                       name: "refute",
-                      version: "0.2.0",
+                      version: "0.2.1",
                       informationUri: "https://github.com/omrajput14/refute",
                       rules: []
                     }
