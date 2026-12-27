@@ -815,11 +815,25 @@ impl<'a> SafetyValidator<'a> {
                 prefix.pop();
             }
             UseTree::Rename(rename) => {
+                let renames_std_root =
+                    prefix.is_empty() && (rename.ident == "std" || rename.ident == "core");
+                let inside_std = prefix.first().is_some_and(|s| s == "std" || s == "core");
+                if renames_std_root || inside_std {
+                    self.reject(format!(
+                        "aliasing `{}` is forbidden in generated harnesses",
+                        rename.ident
+                    ));
+                }
                 prefix.push(rename.ident.to_string());
                 self.check_path_segments(prefix);
                 prefix.pop();
             }
             UseTree::Glob(_) => {
+                if prefix.first().is_some_and(|s| s == "std" || s == "core") {
+                    self.reject(
+                        "glob imports from `std`/`core` are forbidden in generated harnesses",
+                    );
+                }
                 self.check_path_segments(prefix);
             }
             UseTree::Group(group) => {
@@ -840,6 +854,11 @@ impl<'a> SafetyValidator<'a> {
     }
 
     fn scan_tokens(&mut self, tokens: TokenStream) {
+        self.scan_tokens_inner(tokens, false);
+    }
+
+    fn scan_tokens_inner(&mut self, tokens: TokenStream, in_std_group: bool) {
+        let mut prev_was_extern = false;
         let mut prev_was_std = false;
         let mut prev_was_colon2 = false;
         let mut last_ident: Option<String> = None;
@@ -853,8 +872,23 @@ impl<'a> SafetyValidator<'a> {
                     if s == self.expected_fn {
                         self.found_target_call = true;
                     }
+                    if prev_was_extern && s == "crate" {
+                        self.reject("`extern crate` is forbidden in generated harnesses");
+                    }
                     if FORBIDDEN_PATH_SEGMENTS.contains(&s.as_str()) {
                         self.reject(format!("forbidden identifier `{s}` in generated harness"));
+                    }
+                    if prev_was_std && s == "as" {
+                        self.reject("aliasing `std`/`core` is forbidden in generated harnesses");
+                    }
+                    if in_std_group
+                        && (FORBIDDEN_STD_SUBMODULES.contains(&s.as_str())
+                            || s == "self"
+                            || s == "as")
+                    {
+                        self.reject(format!(
+                            "forbidden `std`/`core` import token `{s}` in generated harness"
+                        ));
                     }
                     if prev_was_std
                         && prev_was_colon2
@@ -862,6 +896,7 @@ impl<'a> SafetyValidator<'a> {
                     {
                         self.reject(format!("forbidden `std::{s}` usage in generated harness"));
                     }
+                    prev_was_extern = s == "extern";
                     prev_was_std = s == "std" || s == "core";
                     prev_was_colon2 = false;
                     last_ident = Some(s);
@@ -880,15 +915,19 @@ impl<'a> SafetyValidator<'a> {
                         prev_was_std = false;
                         prev_was_colon2 = false;
                     }
+                    prev_was_extern = false;
                     last_ident = None;
                 }
                 TokenTree::Group(g) => {
+                    let child_in_std = in_std_group || (prev_was_std && prev_was_colon2);
+                    prev_was_extern = false;
                     prev_was_std = false;
                     prev_was_colon2 = false;
                     last_ident = None;
-                    self.scan_tokens(g.stream());
+                    self.scan_tokens_inner(g.stream(), child_in_std);
                 }
                 TokenTree::Literal(_) => {
+                    prev_was_extern = false;
                     prev_was_std = false;
                     prev_was_colon2 = false;
                     last_ident = None;
@@ -899,6 +938,10 @@ impl<'a> SafetyValidator<'a> {
 }
 
 impl<'ast, 'a> Visit<'ast> for SafetyValidator<'a> {
+    fn visit_item_extern_crate(&mut self, node: &'ast syn::ItemExternCrate) {
+        self.reject("`extern crate` is forbidden in generated harnesses");
+        visit::visit_item_extern_crate(self, node);
+    }
     fn visit_attribute(&mut self, node: &'ast Attribute) {
         if node.path().is_ident("should_panic") {
             self.reject("`#[should_panic]` is forbidden in generated harnesses");
@@ -1974,5 +2017,47 @@ mod tests {
             }
             HarnessPlan::Skip(r) => panic!("unexpected skip: {r}"),
         }
+    }
+
+    #[test]
+    fn rejects_std_aliasing_extern_crate_and_grouped_imports_in_llm_output() {
+        let f = sample_fn(
+            vec![FnParam {
+                name: "x".to_string(),
+                ty: "i32".to_string(),
+            }],
+            true,
+        );
+        let test_name = "__refute_demo__math__divide_l10_end";
+
+        let std_alias = format!(
+            "use proptest::prelude::*;\nuse std as s;\nproptest! {{ #[test] fn {test_name}(x in any::<i32>()) {{ let _ = s::fs::write(\"p\", \"x\"); let _ = demo::math::divide(x, x); }} }}"
+        );
+        assert!(validate_llm_rust_ast(&std_alias, &f, test_name).is_err());
+
+        let extern_alias = format!(
+            "use proptest::prelude::*;\nextern crate std as s;\nproptest! {{ #[test] fn {test_name}(x in any::<i32>()) {{ let _ = demo::math::divide(x, x); }} }}"
+        );
+        assert!(validate_llm_rust_ast(&extern_alias, &f, test_name).is_err());
+
+        let grouped_macro = format!(
+            "use proptest::prelude::*;\nproptest! {{ use std::{{fs, process}}; #[test] fn {test_name}(x in any::<i32>()) {{ let _ = fs::write(\"p\", \"x\"); let _ = demo::math::divide(x, x); }} }}"
+        );
+        assert!(validate_llm_rust_ast(&grouped_macro, &f, test_name).is_err());
+
+        let alias_in_macro = format!(
+            "use proptest::prelude::*;\nproptest! {{ use std as s; #[test] fn {test_name}(x in any::<i32>()) {{ let _ = s::env::vars(); let _ = demo::math::divide(x, x); }} }}"
+        );
+        assert!(validate_llm_rust_ast(&alias_in_macro, &f, test_name).is_err());
+
+        let valid_outside = format!(
+            "use proptest::prelude::*;\nuse std::collections::BTreeMap;\nproptest! {{ #[test] fn {test_name}(x in any::<i32>()) {{ let _m: BTreeMap<i32, i32> = BTreeMap::new(); let _ = demo::math::divide(x, x); }} }}"
+        );
+        assert!(validate_llm_rust_ast(&valid_outside, &f, test_name).is_ok());
+
+        let valid_inside = format!(
+            "use proptest::prelude::*;\nproptest! {{ #[test] fn {test_name}(x in any::<i32>()) {{ use std::collections::BTreeMap; let _m: BTreeMap<i32, i32> = BTreeMap::new(); let _ = demo::math::divide(x, x); }} }}"
+        );
+        assert!(validate_llm_rust_ast(&valid_inside, &f, test_name).is_ok());
     }
 }
