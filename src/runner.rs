@@ -990,25 +990,33 @@ fn build_reproduction_test(
     let assignments = split_top_level_assignments(failing_input);
 
     if assignments.len() == non_self_params.len() && !non_self_params.is_empty() {
+        let mut all_ok = true;
         for (param, (_, val)) in non_self_params.iter().zip(assignments.iter()) {
-            append_repro_binding(&mut bindings, &mut args, param, val, &type_params);
+            if !append_repro_binding(&mut bindings, &mut args, param, val, &type_params) {
+                all_ok = false;
+                break;
+            }
         }
 
-        let call_expr = if let Some(init) = crate::generator::receiver_init_expr(func, target_mode)
-        {
-            let turbofish = crate::generator::generic_turbofish(func);
-            bindings.push(format!("    let __self = {init};"));
-            format!("__self.{}{turbofish}({})", func.name, args.join(", "))
-        } else {
-            format!("{call_target}({})", args.join(", "))
-        };
+        if all_ok {
+            let call_expr =
+                if let Some(init) = crate::generator::receiver_init_expr(func, target_mode) {
+                    let turbofish = crate::generator::generic_turbofish(func);
+                    bindings.push(format!("    let __self = {init};"));
+                    format!("__self.{}{turbofish}({})", func.name, args.join(", "))
+                } else {
+                    format!("{call_target}({})", args.join(", "))
+                };
 
-        let body = format!("{}\n    let _ = {call_expr};", bindings.join("\n"));
-
-        return format!(
-            "#[test]\nfn refute_regression_{}() {{\n{body}\n}}",
-            func.name
-        );
+            let body = format!("{}\n    let _ = {call_expr};", bindings.join("\n"));
+            let candidate = format!(
+                "#[test]\nfn refute_regression_{}() {{\n{body}\n}}",
+                func.name
+            );
+            if syn::parse_file(&candidate).is_ok() {
+                return candidate;
+            }
+        }
     }
 
     format!(
@@ -1023,7 +1031,7 @@ fn append_repro_binding(
     param: &FnParam,
     val: &str,
     type_params: &[String],
-) {
+) -> bool {
     let parsed = syn::parse_str::<syn::Type>(param.ty.trim())
         .ok()
         .map(|mut t| {
@@ -1041,7 +1049,7 @@ fn append_repro_binding(
             bindings.push(format!("    let {}: String = ({val}).into();", param.name));
         }
         args.push(param.name.clone());
-        return;
+        return true;
     }
 
     if let Some(syn::Type::Reference(r)) = &parsed
@@ -1051,7 +1059,7 @@ fn append_repro_binding(
             syn::Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "str") => {
                 bindings.push(format!("    let {}: &str = {val};", param.name));
                 args.push(param.name.clone());
-                return;
+                return true;
             }
             syn::Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "Path") => {
                 bindings.push(format!(
@@ -1059,7 +1067,7 @@ fn append_repro_binding(
                     param.name
                 ));
                 args.push(param.name.clone());
-                return;
+                return true;
             }
             syn::Type::Slice(slice) => {
                 let inner = crate::ast::compact_tokens(&slice.elem);
@@ -1068,18 +1076,31 @@ fn append_repro_binding(
                 } else {
                     inner
                 };
-                bindings.push(format!(
-                    "    let {}: Vec<{normalized_inner}> = vec!{val};",
-                    param.name
-                ));
-                args.push(format!("&{}", param.name));
-                return;
+                if is_string_type_name(&normalized_inner) {
+                    if let Some(expr) = format_string_vec_expr(val) {
+                        bindings.push(format!("    let {}: Vec<String> = {expr};", param.name));
+                        args.push(format!("&{}", param.name));
+                        return true;
+                    }
+                    return false;
+                }
+                if !val.contains('{') && !(val.contains(':') && !val.starts_with('[')) {
+                    bindings.push(format!(
+                        "    let {}: Vec<{normalized_inner}> = vec!{val};",
+                        param.name
+                    ));
+                    args.push(format!("&{}", param.name));
+                    return true;
+                }
+                return false;
             }
             other => {
                 let inner_ty = crate::ast::compact_tokens(other);
-                append_owned_repro_binding(bindings, &param.name, &inner_ty, val);
+                if !append_owned_repro_binding(bindings, &param.name, &inner_ty, val) {
+                    return false;
+                }
                 args.push(format!("&{}", param.name));
-                return;
+                return true;
             }
         }
     }
@@ -1088,34 +1109,325 @@ fn append_repro_binding(
         .as_ref()
         .map(crate::ast::compact_tokens)
         .unwrap_or_else(|| param.ty.trim().to_string());
-    append_owned_repro_binding(bindings, &param.name, resolved_ty.as_str(), val);
+    if !append_owned_repro_binding(bindings, &param.name, resolved_ty.as_str(), val) {
+        return false;
+    }
     args.push(param.name.clone());
+    true
 }
 
-fn append_owned_repro_binding(bindings: &mut Vec<String>, name: &str, ty: &str, val: &str) {
-    if ty == "PathBuf" || ty == "std::path::PathBuf" {
-        bindings.push(format!("    let {name} = std::path::PathBuf::from({val});"));
-    } else if ty.starts_with("Vec<") || ty.starts_with("std::vec::Vec<") {
-        bindings.push(format!("    let {name}: {ty} = vec!{val};"));
-    } else if ty == "String" {
-        bindings.push(format!("    let {name}: String = ({val}).into();"));
-    } else if ty == "f32" || ty == "f64" {
-        let lit = match val {
+fn is_string_type_name(ty: &str) -> bool {
+    matches!(ty.trim(), "String" | "std::string::String")
+}
+
+fn is_quoted_string_literal(val: &str) -> bool {
+    let trimmed = val.trim();
+    trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"')
+}
+
+fn split_top_level_items(inner: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth_paren = 0usize;
+    let mut depth_bracket = 0usize;
+    let mut depth_brace = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (idx, ch) in inner.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '(' => depth_paren += 1,
+            ')' => depth_paren = depth_paren.saturating_sub(1),
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket = depth_bracket.saturating_sub(1),
+            '{' => depth_brace += 1,
+            '}' => depth_brace = depth_brace.saturating_sub(1),
+            c if c == sep && depth_paren == 0 && depth_bracket == 0 && depth_brace == 0 => {
+                parts.push(inner[start..idx].trim());
+                start = idx + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn split_first_top_level_colon(entry: &str) -> Option<(&str, &str)> {
+    let mut depth_paren = 0usize;
+    let mut depth_bracket = 0usize;
+    let mut depth_brace = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (idx, ch) in entry.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '(' => depth_paren += 1,
+            ')' => depth_paren = depth_paren.saturating_sub(1),
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket = depth_bracket.saturating_sub(1),
+            '{' => depth_brace += 1,
+            '}' => depth_brace = depth_brace.saturating_sub(1),
+            ':' if depth_paren == 0 && depth_bracket == 0 && depth_brace == 0 => {
+                return Some((entry[..idx].trim(), entry[idx + 1..].trim()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn format_scalar_value(ty: &str, val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    if is_string_type_name(ty) {
+        if is_quoted_string_literal(trimmed) {
+            return Some(format!("String::from({trimmed})"));
+        }
+        return None;
+    }
+    if ty == "f32" || ty == "f64" {
+        return Some(match trimmed {
             "NaN" => format!("{ty}::NAN"),
             "inf" => format!("{ty}::INFINITY"),
             "-inf" => format!("{ty}::NEG_INFINITY"),
-            _ => val.to_string(),
+            other => other.to_string(),
+        });
+    }
+    if trimmed.contains('{') || (trimmed.contains(':') && !is_quoted_string_literal(trimmed)) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn format_string_vec_expr(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    if trimmed == "[]" {
+        return Some("Vec::new()".to_string());
+    }
+    let inner = trimmed.strip_prefix('[')?.strip_suffix(']')?;
+    let items = split_top_level_items(inner, ',');
+    if items.iter().all(|item| is_quoted_string_literal(item)) {
+        Some(format!(
+            "[{}].into_iter().map(String::from).collect()",
+            items.join(", ")
+        ))
+    } else {
+        None
+    }
+}
+
+fn extract_generic_args<'a>(
+    ty: &'a str,
+    prefixes: &[&'static str],
+) -> Option<(&'static str, &'a str)> {
+    for &prefix in prefixes {
+        if let Some(rest) = ty.strip_prefix(prefix)
+            && let Some(inner) = rest.strip_suffix('>')
+        {
+            return Some((prefix.strip_suffix('<').unwrap_or(prefix), inner.trim()));
+        }
+    }
+    None
+}
+
+fn append_owned_repro_binding(bindings: &mut Vec<String>, name: &str, ty: &str, val: &str) -> bool {
+    let ty = ty.trim();
+    let val = val.trim();
+
+    if ty == "PathBuf" || ty == "std::path::PathBuf" {
+        if !is_quoted_string_literal(val) {
+            return false;
+        }
+        bindings.push(format!("    let {name} = std::path::PathBuf::from({val});"));
+        return true;
+    }
+
+    if is_string_type_name(ty) {
+        if !is_quoted_string_literal(val) {
+            return false;
+        }
+        bindings.push(format!("    let {name}: String = ({val}).into();"));
+        return true;
+    }
+
+    if ty == "f32" || ty == "f64" {
+        let Some(lit) = format_scalar_value(ty, val) else {
+            return false;
         };
         bindings.push(format!("    let {name}: {ty} = {lit};"));
-    } else if (ty.starts_with("BTreeSet<") || ty.starts_with("HashSet<"))
-        && let Some(inner) = val.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
-    {
-        bindings.push(format!(
-            "    let {name}: std::collections::{ty} = vec![{inner}].into_iter().collect();"
-        ));
-    } else {
-        bindings.push(format!("    let {name}: {ty} = {val};"));
+        return true;
     }
+
+    if let Some((_, inner_ty)) = extract_generic_args(ty, &["Vec<", "std::vec::Vec<"]) {
+        if is_string_type_name(inner_ty) {
+            let Some(expr) = format_string_vec_expr(val) else {
+                return false;
+            };
+            bindings.push(format!("    let {name}: Vec<String> = {expr};"));
+            return true;
+        }
+        if val.contains('{') || (val.contains(':') && !val.starts_with('[')) {
+            return false;
+        }
+        bindings.push(format!("    let {name}: {ty} = vec!{val};"));
+        return true;
+    }
+
+    if let Some((_, inner_ty)) = extract_generic_args(ty, &["Option<", "std::option::Option<"]) {
+        if val == "None" {
+            bindings.push(format!("    let {name}: {ty} = None;"));
+            return true;
+        }
+        if let Some(payload) = val.strip_prefix("Some(").and_then(|s| s.strip_suffix(')')) {
+            let Some(formatted) = format_scalar_value(inner_ty, payload) else {
+                return false;
+            };
+            bindings.push(format!("    let {name}: {ty} = Some({formatted});"));
+            return true;
+        }
+        return false;
+    }
+
+    if let Some((_, inner_args)) = extract_generic_args(ty, &["Result<", "std::result::Result<"]) {
+        let arg_parts = split_top_level_items(inner_args, ',');
+        if arg_parts.len() != 2 {
+            return false;
+        }
+        if let Some(payload) = val.strip_prefix("Ok(").and_then(|s| s.strip_suffix(')')) {
+            let Some(formatted) = format_scalar_value(arg_parts[0], payload) else {
+                return false;
+            };
+            bindings.push(format!("    let {name}: {ty} = Ok({formatted});"));
+            return true;
+        }
+        if let Some(payload) = val.strip_prefix("Err(").and_then(|s| s.strip_suffix(')')) {
+            let Some(formatted) = format_scalar_value(arg_parts[1], payload) else {
+                return false;
+            };
+            bindings.push(format!("    let {name}: {ty} = Err({formatted});"));
+            return true;
+        }
+        return false;
+    }
+
+    if let Some((base, inner_ty)) = extract_generic_args(
+        ty,
+        &[
+            "BTreeSet<",
+            "std::collections::BTreeSet<",
+            "HashSet<",
+            "std::collections::HashSet<",
+        ],
+    ) {
+        let full_base = if base.contains("HashSet") {
+            "std::collections::HashSet"
+        } else {
+            "std::collections::BTreeSet"
+        };
+        let Some(inner) = val.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+            return false;
+        };
+        let inner = inner.trim();
+        if inner.is_empty() {
+            bindings.push(format!(
+                "    let {name}: {full_base}<{inner_ty}> = {full_base}::new();"
+            ));
+            return true;
+        }
+        let items = split_top_level_items(inner, ',');
+        let mut rendered_items = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(fmt_item) = format_scalar_value(inner_ty, item) else {
+                return false;
+            };
+            rendered_items.push(fmt_item);
+        }
+        bindings.push(format!(
+            "    let {name}: {full_base}<{inner_ty}> = [{}].into_iter().collect();",
+            rendered_items.join(", ")
+        ));
+        return true;
+    }
+
+    if let Some((base, inner_args)) = extract_generic_args(
+        ty,
+        &[
+            "BTreeMap<",
+            "std::collections::BTreeMap<",
+            "HashMap<",
+            "std::collections::HashMap<",
+        ],
+    ) {
+        let full_base = if base.contains("HashMap") {
+            "std::collections::HashMap"
+        } else {
+            "std::collections::BTreeMap"
+        };
+        let arg_parts = split_top_level_items(inner_args, ',');
+        if arg_parts.len() != 2 {
+            return false;
+        }
+        let Some(inner) = val.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+            return false;
+        };
+        let inner = inner.trim();
+        if inner.is_empty() {
+            bindings.push(format!(
+                "    let {name}: {full_base}<{inner_args}> = {full_base}::new();"
+            ));
+            return true;
+        }
+        let entries = split_top_level_items(inner, ',');
+        let mut pairs = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let Some((k, v)) = split_first_top_level_colon(entry) else {
+                return false;
+            };
+            let (Some(fk), Some(fv)) = (
+                format_scalar_value(arg_parts[0], k),
+                format_scalar_value(arg_parts[1], v),
+            ) else {
+                return false;
+            };
+            pairs.push(format!("({fk}, {fv})"));
+        }
+        bindings.push(format!(
+            "    let {name}: {full_base}<{inner_args}> = [{}].into_iter().collect();",
+            pairs.join(", ")
+        ));
+        return true;
+    }
+
+    if val.contains('{') || (val.contains(':') && !is_quoted_string_literal(val)) {
+        return false;
+    }
+    bindings.push(format!("    let {name}: {ty} = {val};"));
+    true
 }
 
 fn split_top_level_assignments(input: &str) -> Vec<(String, String)> {
@@ -1455,5 +1767,68 @@ error: could not compile `refute-harness` due to 1 previous error"#;
             "error[E0308]: mismatched types\n  expected `&syn::Path`, found `&std::path::Path`";
         assert!(is_non_std_path_error(&func, err));
         assert!(!is_non_std_path_error(&sample_fn(), err));
+    }
+
+    #[test]
+    fn formats_compilable_reproduction_tests_for_collections_and_string_containers() {
+        let mut func = sample_fn();
+        func.params = vec![
+            FnParam {
+                name: "words".to_string(),
+                ty: "Vec<String>".to_string(),
+            },
+            FnParam {
+                name: "maybe".to_string(),
+                ty: "Option<String>".to_string(),
+            },
+            FnParam {
+                name: "res".to_string(),
+                ty: "Result<String, i32>".to_string(),
+            },
+            FnParam {
+                name: "tags".to_string(),
+                ty: "BTreeSet<String>".to_string(),
+            },
+            FnParam {
+                name: "counts".to_string(),
+                ty: "std::collections::BTreeMap<String, i32>".to_string(),
+            },
+            FnParam {
+                name: "ids".to_string(),
+                ty: "HashMap<i32, i32>".to_string(),
+            },
+        ];
+
+        let repro = build_reproduction_test(
+            &func,
+            "words = [\"a\", \"b\"], maybe = Some(\"hi\"), res = Ok(\"ok\"), tags = {\"t1\"}, counts = {\"k\": 1}, ids = {2: 3}",
+            HarnessTargetMode::ExternalCrate,
+        );
+        assert!(!repro.contains("#[ignore"));
+        assert!(syn::parse_file(&repro).is_ok());
+        assert!(repro.contains("[\"a\", \"b\"].into_iter().map(String::from).collect()"));
+        assert!(repro.contains("Some(String::from(\"hi\"))"));
+        assert!(repro.contains("Ok(String::from(\"ok\"))"));
+        assert!(repro.contains(
+            "std::collections::BTreeSet<String> = [String::from(\"t1\")].into_iter().collect();"
+        ));
+        assert!(repro.contains("std::collections::BTreeMap<String, i32> = [(String::from(\"k\"), 1)].into_iter().collect();"));
+        assert!(
+            repro.contains("std::collections::HashMap<i32, i32> = [(2, 3)].into_iter().collect();")
+        );
+
+        // Unrepresentable debug-printed struct/map value falls back to #[ignore] instead of broken Rust.
+        let mut custom = sample_fn();
+        custom.params = vec![FnParam {
+            name: "cfg".to_string(),
+            ty: "CustomCfg".to_string(),
+        }];
+        let ignored = build_reproduction_test(
+            &custom,
+            "cfg = CustomCfg { flag: true }",
+            HarnessTargetMode::ExternalCrate,
+        );
+        assert!(ignored.contains("#[ignore"));
+        assert!(syn::parse_file(&ignored).is_ok());
     }
 }

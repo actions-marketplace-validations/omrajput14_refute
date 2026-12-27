@@ -242,6 +242,10 @@ pub fn save_regression_tests(
             &candidate.result.function.qualified_path,
             &ce.reproduction_test,
         );
+        if syn::parse_file(&rendered).is_err() {
+            summary.tests_skipped_non_external += 1;
+            continue;
+        }
         grouped
             .entry(dest)
             .or_default()
@@ -687,6 +691,11 @@ mod tests {
             "shrunk",
             "#[test]\n#[ignore = \"shrunk input requires manual binding\"]\nfn refute_regression_shrunk() {}",
         );
+        let r_invalid = make_res(
+            "demo::broken",
+            "broken",
+            "#[test]\nfn refute_regression_broken() { let m = {0: 1}; }",
+        );
 
         let candidates = vec![
             RegressionCandidate {
@@ -709,6 +718,11 @@ mod tests {
                 crate_manifest_dir: Some(crate_dir.to_path_buf()),
                 is_external_crate: true,
             },
+            RegressionCandidate {
+                result: &r_invalid,
+                crate_manifest_dir: Some(crate_dir.to_path_buf()),
+                is_external_crate: true,
+            },
         ];
 
         let first = save_regression_tests(
@@ -718,7 +732,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(first.tests_added, 2);
-        assert_eq!(first.tests_skipped_non_external, 2);
+        assert_eq!(first.tests_skipped_non_external, 3);
         assert_eq!(first.tests_skipped_existing, 0);
 
         let saved_file = fs::read_to_string(crate_dir.join("tests/refute_regressions.rs")).unwrap();
@@ -726,6 +740,7 @@ mod tests {
         assert!(saved_file.contains("fn refute_regression_demo_b_divide()"));
         assert!(!saved_file.contains("refute_regression_secret"));
         assert!(!saved_file.contains("refute_regression_shrunk"));
+        assert!(!saved_file.contains("refute_regression_broken"));
 
         // Second run must be idempotent without duplicating existing tests.
         let second = save_regression_tests(
