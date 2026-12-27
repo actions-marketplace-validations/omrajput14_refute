@@ -836,3 +836,140 @@ fn end_to_end_supports_init_doctor_config_sarif_and_seed() {
     );
     assert_eq!(results[0]["properties"]["seed"], 12345);
 }
+
+#[test]
+fn end_to_end_staged_compiles_index_blob_and_seed_is_deterministic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"idx_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn checked_fn(x: i32) -> i32 { x.saturating_add(1) }\n",
+    )
+    .unwrap();
+
+    git(repo, &["init"]);
+    git(repo, &["config", "user.email", "test@example.com"]);
+    git(repo, &["config", "user.name", "Refute Test"]);
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+
+    let bin = env!("CARGO_BIN_EXE_refute");
+    let target_cache = repo.join("target-cache");
+
+    // 1. Stage a BUGGY version, then make the working tree SAFE without staging.
+    // `--staged` MUST compile the staged index blob and find the counterexample.
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn checked_fn(x: i32) -> i32 { 10 / x }\n",
+    )
+    .unwrap();
+    git(repo, &["add", "src/lib.rs"]);
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn checked_fn(x: i32) -> i32 { x.saturating_add(1) }\n",
+    )
+    .unwrap();
+
+    let staged_bug = Command::new(bin)
+        .args([
+            "--repo",
+            repo.to_str().unwrap(),
+            "--staged",
+            "--offline",
+            "--format",
+            "json",
+            "--cases",
+            "64",
+            "--target-dir",
+            target_cache.to_str().unwrap(),
+        ])
+        .output()
+        .expect("refute --staged should run on buggy staged blob");
+    assert_eq!(staged_bug.status.code(), Some(1));
+    let bug_report: RefuteReport =
+        serde_json::from_slice(&staged_bug.stdout).expect("valid JSON report");
+    assert_eq!(
+        bug_report.results[0].status,
+        VerificationStatus::CounterexampleFound
+    );
+
+    // 2. Stage a SAFE version, then put a BUGGY edit in the working tree.
+    // `--staged` MUST compile the staged safe blob and report pass (0 counterexamples).
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn checked_fn(x: i32) -> i32 { x.saturating_add(2) }\n",
+    )
+    .unwrap();
+    git(repo, &["add", "src/lib.rs"]);
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn checked_fn(x: i32) -> i32 { 10 / x }\n",
+    )
+    .unwrap();
+
+    let staged_safe = Command::new(bin)
+        .args([
+            "--repo",
+            repo.to_str().unwrap(),
+            "--staged",
+            "--offline",
+            "--format",
+            "json",
+            "--cases",
+            "64",
+            "--target-dir",
+            target_cache.to_str().unwrap(),
+        ])
+        .output()
+        .expect("refute --staged should pass on safe staged blob");
+    assert_eq!(staged_safe.status.code(), Some(0));
+    let safe_report: RefuteReport =
+        serde_json::from_slice(&staged_safe.stdout).expect("valid JSON report");
+    assert_eq!(
+        safe_report.results[0].status,
+        VerificationStatus::PassedBounded
+    );
+
+    // 3. Verify `--seed` produces identical failing inputs across repeated runs.
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn checked_fn(x: i32) -> i32 { let y = (x as u32).wrapping_mul(2654435761); if x > 100 && y % 64 == 0 { panic!(\"hit\"); } x }\n",
+    )
+    .unwrap();
+    let run_with_seed = || {
+        let out = Command::new(bin)
+            .args([
+                "--repo",
+                repo.to_str().unwrap(),
+                "--offline",
+                "--format",
+                "json",
+                "--cases",
+                "512",
+                "--seed",
+                "424242",
+                "--target-dir",
+                target_cache.to_str().unwrap(),
+            ])
+            .output()
+            .expect("refute --seed should run");
+        assert_eq!(out.status.code(), Some(1));
+        let report: RefuteReport = serde_json::from_slice(&out.stdout).expect("valid JSON");
+        report.results[0]
+            .counterexample
+            .as_ref()
+            .expect("should find counterexample")
+            .failing_input
+            .clone()
+    };
+    let first_input = run_with_seed();
+    let second_input = run_with_seed();
+    assert_eq!(first_input, second_input);
+}

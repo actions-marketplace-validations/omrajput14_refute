@@ -2,8 +2,8 @@ use crate::ast::extract_changed_functions;
 use crate::commands::{run_doctor, run_init};
 use crate::config::{RefuteConfig, load_config};
 use crate::diff::{
-    collect_untracked_rust_files, merge_file_diffs, parse_unified_diff, read_git_index_file,
-    run_git_diff, run_git_diff_staged,
+    collect_untracked_rust_files, materialize_staged_repo, merge_file_diffs, parse_unified_diff,
+    read_git_index_file, run_git_diff, run_git_diff_staged,
 };
 use crate::generator::{
     GeneratorConfig, HarnessPlan, HarnessTargetMode, generate_harness, generate_via_template,
@@ -130,8 +130,8 @@ struct Cli {
     seed: Option<u64>,
 
     /// Skip LLM calls and use the deterministic panic-hunting template generator
-    #[arg(long)]
-    offline: bool,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_name = "BOOL")]
+    offline: Option<bool>,
 
     /// OpenAI-compatible chat completions API URL
     #[arg(long, env = "REFUTE_LLM_URL")]
@@ -150,20 +150,20 @@ struct Cli {
     target_dir: Option<PathBuf>,
 
     /// Exit with code 1 if any function ends in `error` or `timed_out`
-    #[arg(long)]
-    fail_on_error: bool,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_name = "BOOL")]
+    fail_on_error: Option<bool>,
 
     /// Only list changed functions without generating or running harnesses
     #[arg(long)]
     list_only: bool,
 
     /// Also run Kani bounded model checking on eligible changed functions
-    #[arg(long)]
-    kani: bool,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_name = "BOOL")]
+    kani: Option<bool>,
 
     /// Emit GitHub Actions workflow annotations (`::error` / `::warning`) to stderr
-    #[arg(long)]
-    annotations: bool,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_name = "BOOL")]
+    annotations: Option<bool>,
 
     /// Save compilable counterexample regression tests (defaults to <crate>/tests/refute_regressions.rs)
     #[arg(
@@ -238,10 +238,10 @@ fn run() -> Result<bool> {
     let effective_timeout = cli.timeout.or(cfg.timeout).unwrap_or(60);
     let effective_build_timeout = cli.build_timeout.or(cfg.build_timeout).unwrap_or(180);
     let effective_cases = cli.cases.or(cfg.cases).unwrap_or(256);
-    let effective_offline = cli.offline || cfg.offline.unwrap_or(false);
-    let effective_kani = cli.kani || cfg.kani.unwrap_or(false);
-    let effective_fail_on_error = cli.fail_on_error || cfg.fail_on_error.unwrap_or(false);
-    let effective_annotations = cli.annotations || cfg.annotations.unwrap_or(false);
+    let effective_offline = cli.offline.or(cfg.offline).unwrap_or(false);
+    let effective_kani = cli.kani.or(cfg.kani).unwrap_or(false);
+    let effective_fail_on_error = cli.fail_on_error.or(cfg.fail_on_error).unwrap_or(false);
+    let effective_annotations = cli.annotations.or(cfg.annotations).unwrap_or(false);
     let effective_seed = cli.seed.or(cfg.seed);
 
     let diff_text = match (&cli.diff_file, cli.staged) {
@@ -252,10 +252,13 @@ fn run() -> Result<bool> {
     };
 
     let mut file_diffs = parse_unified_diff(&diff_text);
-    if cli.include_untracked {
-        let untracked = collect_untracked_rust_files(&repo_root)?;
-        file_diffs = merge_file_diffs(file_diffs, untracked);
-    }
+    let untracked = if cli.include_untracked {
+        let extra = collect_untracked_rust_files(&repo_root)?;
+        file_diffs = merge_file_diffs(file_diffs, extra.clone());
+        extra
+    } else {
+        Vec::new()
+    };
     let gen_config = GeneratorConfig {
         offline: effective_offline,
         api_url: cli.llm_url.clone(),
@@ -271,6 +274,23 @@ fn run() -> Result<bool> {
     };
 
     let scratch = tempfile::tempdir().context("failed to create temporary scratch directory")?;
+    let effective_repo_root = if cli.staged {
+        let staged_root = materialize_staged_repo(&repo_root, &scratch.path().join("staged-repo"))?;
+        for extra in &untracked {
+            let src = repo_root.join(&extra.path);
+            let dst = staged_root.join(&extra.path);
+            if src.is_file() {
+                if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(&src, &dst)?;
+            }
+        }
+        staged_root
+    } else {
+        repo_root.clone()
+    };
+
     let mut crate_cache: HashMap<PathBuf, Option<CrateInfo>> = HashMap::new();
     let mut results: Vec<Option<FunctionResult>> = Vec::new();
     let mut pending_proptests: Vec<PendingProptest> = Vec::new();
@@ -280,7 +300,7 @@ fn run() -> Result<bool> {
         if cfg.is_file_excluded(&file_diff.path) {
             continue;
         }
-        let abs_path = repo_root.join(&file_diff.path);
+        let abs_path = effective_repo_root.join(&file_diff.path);
         if !abs_path.is_file() {
             continue;
         }
@@ -292,11 +312,14 @@ fn run() -> Result<bool> {
             fs::read_to_string(&abs_path)
                 .with_context(|| format!("failed to read `{}`", abs_path.display()))?
         };
-        let cache_key = abs_path.parent().unwrap_or(&repo_root).to_path_buf();
+        let cache_key = abs_path
+            .parent()
+            .unwrap_or(&effective_repo_root)
+            .to_path_buf();
         let crate_info = match crate_cache.get(&cache_key) {
             Some(cached) => cached.clone(),
             None => {
-                let discovered = discover_crate_for_file(&repo_root, &file_diff.path)?;
+                let discovered = discover_crate_for_file(&effective_repo_root, &file_diff.path)?;
                 crate_cache.insert(cache_key, discovered.clone());
                 discovered
             }
@@ -381,7 +404,7 @@ fn run() -> Result<bool> {
                             &kani_harness,
                             crate_info.as_ref(),
                             target_mode,
-                            &repo_root,
+                            &effective_repo_root,
                             scratch.path(),
                             &run_config,
                         )?;
@@ -404,8 +427,12 @@ fn run() -> Result<bool> {
     }
 
     if !pending_proptests.is_empty() {
-        let batch_results =
-            run_proptest_batch(&pending_proptests, &repo_root, scratch.path(), &run_config)?;
+        let batch_results = run_proptest_batch(
+            &pending_proptests,
+            &effective_repo_root,
+            scratch.path(),
+            &run_config,
+        )?;
         for ((slot, item), mut res) in pending_indices
             .into_iter()
             .zip(pending_proptests)
@@ -433,7 +460,7 @@ fn run() -> Result<bool> {
                         &fallback,
                         item.crate_info.as_ref(),
                         item.target_mode,
-                        &repo_root,
+                        &effective_repo_root,
                         &fallback_scratch,
                         &run_config,
                     )?;
@@ -476,14 +503,27 @@ fn run() -> Result<bool> {
             .results
             .iter()
             .map(|result| {
-                let abs_path = repo_root.join(&result.function.file_path);
-                let cache_key = abs_path.parent().unwrap_or(&repo_root).to_path_buf();
+                let abs_path = effective_repo_root.join(&result.function.file_path);
+                let cache_key = abs_path
+                    .parent()
+                    .unwrap_or(&effective_repo_root)
+                    .to_path_buf();
                 let crate_info = crate_cache.get(&cache_key).and_then(|c| c.as_ref());
                 let is_external_crate = select_target_mode(&result.function, crate_info)
                     == HarnessTargetMode::ExternalCrate;
+                let crate_manifest_dir = crate_info.map(|c| {
+                    if cli.staged {
+                        c.manifest_dir
+                            .strip_prefix(&effective_repo_root)
+                            .map(|rel| repo_root.join(rel))
+                            .unwrap_or_else(|_| repo_root.clone())
+                    } else {
+                        c.manifest_dir.clone()
+                    }
+                });
                 RegressionCandidate {
                     result,
-                    crate_manifest_dir: crate_info.map(|c| c.manifest_dir.clone()),
+                    crate_manifest_dir,
                     is_external_crate,
                 }
             })
@@ -537,12 +577,35 @@ mod tests {
 
     #[test]
     fn parses_top_level_flags_and_subcommands() {
-        let top = Cli::try_parse_from(["refute", "--offline", "--cases", "64", "--seed", "7"])
-            .expect("top-level flags should parse");
+        let top = Cli::try_parse_from([
+            "refute",
+            "--offline",
+            "--base",
+            "HEAD~1",
+            "--cases",
+            "64",
+            "--seed",
+            "7",
+        ])
+        .expect("top-level flags should parse");
         assert!(top.command.is_none());
-        assert!(top.offline);
+        assert_eq!(top.offline, Some(true));
+        assert_eq!(top.base.as_deref(), Some("HEAD~1"));
         assert_eq!(top.cases, Some(64));
         assert_eq!(top.seed, Some(7));
+
+        let override_false = Cli::try_parse_from(["refute", "--offline=false", "--kani=false"])
+            .expect("explicit false bool override should parse");
+        assert_eq!(override_false.offline, Some(false));
+        assert_eq!(override_false.kani, Some(false));
+
+        let cfg = RefuteConfig {
+            offline: Some(true),
+            ..Default::default()
+        };
+        assert!(!override_false.offline.or(cfg.offline).unwrap_or(false));
+        let omitted = Cli::try_parse_from(["refute"]).expect("empty args should parse");
+        assert!(omitted.offline.or(cfg.offline).unwrap_or(false));
 
         let init = Cli::try_parse_from(["refute", "init", "--dry-run", "--workflow-only"])
             .expect("init subcommand should parse");
@@ -553,6 +616,14 @@ mod tests {
                 workflow_only: true,
                 ..
             })
+        ));
+
+        let with_flag_before_subcmd = Cli::try_parse_from(["refute", "--offline", "init"])
+            .expect("flag with require_equals before subcommand should parse");
+        assert_eq!(with_flag_before_subcmd.offline, Some(true));
+        assert!(matches!(
+            with_flag_before_subcmd.command,
+            Some(Commands::Init { .. })
         ));
 
         let doctor =

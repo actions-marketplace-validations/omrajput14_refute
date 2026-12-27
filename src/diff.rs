@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +90,79 @@ pub fn read_git_index_file(repo_root: &Path, rel_path: &str) -> Result<String> {
         );
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Materializes the staged git index into `dest` so `--staged` compiles staged
+/// blobs instead of unstaged working-tree edits. Returns the staged repo root.
+pub fn materialize_staged_repo(repo_root: &Path, dest: &Path) -> Result<PathBuf> {
+    let toplevel_out = Command::new("git")
+        .current_dir(repo_root)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .context("failed to execute `git rev-parse --show-toplevel`")?;
+    if !toplevel_out.status.success() {
+        let stderr = String::from_utf8_lossy(&toplevel_out.stderr);
+        bail!(
+            "`git rev-parse --show-toplevel` failed ({}): {}",
+            toplevel_out.status,
+            stderr.trim()
+        );
+    }
+    let toplevel = PathBuf::from(String::from_utf8_lossy(&toplevel_out.stdout).trim());
+
+    let prefix_out = Command::new("git")
+        .current_dir(repo_root)
+        .args(["rev-parse", "--show-prefix"])
+        .output()
+        .context("failed to execute `git rev-parse --show-prefix`")?;
+    if !prefix_out.status.success() {
+        let stderr = String::from_utf8_lossy(&prefix_out.stderr);
+        bail!(
+            "`git rev-parse --show-prefix` failed ({}): {}",
+            prefix_out.status,
+            stderr.trim()
+        );
+    }
+    let rel_prefix = String::from_utf8_lossy(&prefix_out.stdout)
+        .trim()
+        .to_string();
+
+    fs::create_dir_all(dest).with_context(|| {
+        format!(
+            "failed to create staged repo directory `{}`",
+            dest.display()
+        )
+    })?;
+    let mut prefix_arg = dest.to_string_lossy().replace('\\', "/");
+    if !prefix_arg.ends_with('/') {
+        prefix_arg.push('/');
+    }
+
+    let checkout = Command::new("git")
+        .current_dir(&toplevel)
+        .args([
+            "checkout-index",
+            "--all",
+            "--force",
+            &format!("--prefix={prefix_arg}"),
+        ])
+        .output()
+        .context("failed to execute `git checkout-index`")?;
+    if !checkout.status.success() {
+        let stderr = String::from_utf8_lossy(&checkout.stderr);
+        bail!(
+            "`git checkout-index` failed ({}): {}",
+            checkout.status,
+            stderr.trim()
+        );
+    }
+
+    let staged_root = if rel_prefix.is_empty() {
+        dest.to_path_buf()
+    } else {
+        dest.join(rel_prefix)
+    };
+    Ok(staged_root.canonicalize().unwrap_or(staged_root))
 }
 
 /// Lists untracked, non-gitignored `.rs` files in `repo_root` and marks all lines as changed.
