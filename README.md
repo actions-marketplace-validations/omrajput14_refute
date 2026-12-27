@@ -13,7 +13,11 @@ Diff-scoped property testing (`proptest`), optional Kani bounded model checking,
 ![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)
 ![SARIF 2.1.0](https://img.shields.io/badge/SARIF-2.1.0-green.svg)
 
-[See It Catch a Bug](#see-it-catch-a-bug) · [GitHub Action](#30-second-github-action-setup) · [Local & Pre-commit](#local--pre-commit-workflows) · [Config](#configuration-refutetoml) · [LLM & Kani](#llm-synthesis--kani) · [Scope & Safety](#scope-limits--safety)
+[See It Catch a Bug](#see-it-catch-a-bug) · [How It Works](#how-it-works) · [GitHub Action](#30-second-github-action-setup) · [Local & Pre-commit](#local--pre-commit-workflows) · [Config](#configuration-refutetoml) · [LLM & Kani](#llm-synthesis--kani) · [Scope & Safety](#scope-limits--safety)
+
+<br/>
+
+<img src="https://raw.githubusercontent.com/omrajput14/refute/main/assets/demo.gif" alt="refute terminal demo catching a division-by-zero panic from a git diff and saving a failing regression test" width="880" />
 
 </div>
 
@@ -65,6 +69,19 @@ Turn public counterexamples directly into permanent integration tests in one fla
 ```bash
 refute --base origin/main --offline --save-tests
 cargo test --test refute_regressions
+```
+
+---
+
+## How It Works
+
+```mermaid
+flowchart LR
+    Diff["git diff / --staged"] --> AST["syn AST Extraction"]
+    AST --> Filter["Skip unchanged & excluded fns"]
+    Filter --> Gen["Harness Generator<br/>(Offline / LLM / Kani)"]
+    Gen --> Sandbox["Batched Isolated<br/>Cargo Sandbox"]
+    Sandbox --> Out["Counterexample + #[test]<br/>PR Comment · Annotations · SARIF 2.1.0"]
 ```
 
 ---
