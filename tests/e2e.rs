@@ -686,3 +686,153 @@ fn end_to_end_saves_and_compiles_regression_tests() {
         String::from_utf8_lossy(&passing_test.stderr)
     );
 }
+
+#[test]
+fn end_to_end_supports_init_doctor_config_sarif_and_seed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"cfg_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub mod ignored;\npub fn boom(x: i32) -> i32 { x }\npub fn legacy_skip_me(x: i32) -> i32 { x }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/ignored.rs"),
+        "pub fn ignored_div(x: i32) -> i32 { x }\n",
+    )
+    .unwrap();
+
+    git(repo, &["init"]);
+    git(repo, &["config", "user.email", "test@example.com"]);
+    git(repo, &["config", "user.name", "Refute Test"]);
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+
+    let bin = env!("CARGO_BIN_EXE_refute");
+
+    // 1. `refute init --dry-run` does not write files; `refute init` creates workflow & config.
+    let dry = Command::new(bin)
+        .args(["init", "--repo", repo.to_str().unwrap(), "--dry-run"])
+        .output()
+        .expect("refute init --dry-run should run");
+    assert_eq!(dry.status.code(), Some(0));
+    assert!(!repo.join(".github/workflows/refute.yml").exists());
+    assert!(!repo.join(".refute.toml").exists());
+
+    let init = Command::new(bin)
+        .args(["init", "--repo", repo.to_str().unwrap()])
+        .output()
+        .expect("refute init should run");
+    assert_eq!(init.status.code(), Some(0));
+    let wf = fs::read_to_string(repo.join(".github/workflows/refute.yml")).unwrap();
+    assert!(wf.contains("omrajput14/refute@v"));
+    assert!(repo.join(".refute.toml").exists());
+
+    // 2. `refute doctor --json` succeeds and reports cargo, git, and config checks.
+    let doctor = Command::new(bin)
+        .args(["doctor", "--repo", repo.to_str().unwrap(), "--json"])
+        .output()
+        .expect("refute doctor --json should run");
+    assert_eq!(doctor.status.code(), Some(0));
+    let doc_json: serde_json::Value =
+        serde_json::from_slice(&doctor.stdout).expect("valid doctor JSON");
+    assert_eq!(doc_json["has_errors"], false);
+    let checks = doc_json["checks"].as_array().unwrap();
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["name"] == "cargo" && c["status"] == "ok")
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["name"] == "git" && c["status"] == "ok")
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["name"] == "config" && c["status"] == "ok")
+    );
+
+    // 3. Configure `.refute.toml` with exclusions, cases, and deterministic seed.
+    fs::write(
+        repo.join(".refute.toml"),
+        "cases = 64\nseed = 12345\nexclude = [\"src/ignored.rs\"]\nexclude_functions = [\"*_skip_me\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub mod ignored;\npub fn boom(x: i32) -> i32 { 10 / x }\npub fn legacy_skip_me(x: i32) -> i32 { 20 / x }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/ignored.rs"),
+        "pub fn ignored_div(x: i32) -> i32 { 30 / x }\n",
+    )
+    .unwrap();
+
+    let sarif_path = repo.join("out.sarif");
+    let target_cache = repo.join("target-cache");
+    let out = Command::new(bin)
+        .args([
+            "--repo",
+            repo.to_str().unwrap(),
+            "--offline",
+            "--format",
+            "json",
+            "--sarif-out",
+            sarif_path.to_str().unwrap(),
+            "--target-dir",
+            target_cache.to_str().unwrap(),
+        ])
+        .output()
+        .expect("refute with .refute.toml and --sarif-out should run");
+    assert_eq!(out.status.code(), Some(1));
+
+    let report: RefuteReport = serde_json::from_slice(&out.stdout).expect("valid JSON report");
+    assert_eq!(report.seed, Some(12345));
+    assert_eq!(report.total_changed_functions, 2);
+    assert!(
+        !report
+            .results
+            .iter()
+            .any(|r| r.function.file_path == "src/ignored.rs")
+    );
+    let skipped = report
+        .results
+        .iter()
+        .find(|r| r.function.name == "legacy_skip_me")
+        .expect("legacy_skip_me should be listed as skipped");
+    assert_eq!(skipped.status, VerificationStatus::Skipped);
+    assert_eq!(skipped.message.as_deref(), Some("excluded by .refute.toml"));
+    let boom = report
+        .results
+        .iter()
+        .find(|r| r.function.name == "boom")
+        .expect("boom should be checked");
+    assert_eq!(boom.status, VerificationStatus::CounterexampleFound);
+
+    let sarif: serde_json::Value =
+        serde_json::from_slice(&fs::read(&sarif_path).expect("out.sarif should exist"))
+            .expect("valid SARIF JSON");
+    assert_eq!(sarif["version"], "2.1.0");
+    let results = sarif["runs"][0]["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["ruleId"], "refute/proptest-counterexample");
+    assert_eq!(
+        results[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+        "src/lib.rs"
+    );
+    assert_eq!(
+        results[0]["locations"][0]["physicalLocation"]["region"]["startLine"],
+        2
+    );
+    assert_eq!(results[0]["properties"]["seed"], 12345);
+}

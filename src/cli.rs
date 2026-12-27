@@ -8,7 +8,7 @@ use crate::generator::{
     GeneratorConfig, HarnessPlan, HarnessTargetMode, generate_harness, generate_via_template,
     sanitize_test_name,
 };
-use crate::kani::{KaniPlan, generate_kani_harness, run_kani_harness};
+use crate::kani::{KaniPlan, generate_kani_harness, is_kani_available, run_kani_harness};
 use crate::model::{
     FunctionResult, GeneratorKind, RefuteReport, VerificationBackend, VerificationStatus,
 };
@@ -22,10 +22,11 @@ use crate::runner::{
 };
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum OutputFormat {
@@ -50,6 +51,15 @@ enum Commands {
         /// Only generate `.github/workflows/refute.yml` (skip `.refute.toml`)
         #[arg(long)]
         workflow_only: bool,
+    },
+    /// Check local toolchain, git repository, `.refute.toml`, LLM, and Kani setup
+    Doctor {
+        /// Path to the repository root
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Output diagnostic report as JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -210,6 +220,7 @@ fn run() -> Result<bool> {
                 run_init(&repo, force, dry_run, workflow_only)?;
                 Ok(false)
             }
+            Commands::Doctor { repo, json } => run_doctor(&repo, json),
         };
     }
 
@@ -594,6 +605,240 @@ fn run_init(repo: &Path, force: bool, dry_run: bool, workflow_only: bool) -> Res
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct DoctorCheck {
+    name: &'static str,
+    status: &'static str,
+    detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct DoctorReport {
+    repo: String,
+    has_errors: bool,
+    checks: Vec<DoctorCheck>,
+}
+
+fn command_version(program: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(program).args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().next()?.trim();
+    if line.is_empty() {
+        None
+    } else {
+        Some(line.to_string())
+    }
+}
+
+fn collect_doctor_report(repo: &Path) -> DoctorReport {
+    let mut checks = Vec::new();
+    let mut has_errors = false;
+
+    match command_version("cargo", &["--version"]) {
+        Some(ver) => checks.push(DoctorCheck {
+            name: "cargo",
+            status: "ok",
+            detail: ver,
+            hint: None,
+        }),
+        None => {
+            has_errors = true;
+            checks.push(DoctorCheck {
+                name: "cargo",
+                status: "error",
+                detail: "cargo not found on PATH".to_string(),
+                hint: Some("Install Rust via https://rustup.rs".to_string()),
+            });
+        }
+    }
+
+    match command_version("rustc", &["--version"]) {
+        Some(ver) => checks.push(DoctorCheck {
+            name: "rustc",
+            status: "ok",
+            detail: ver,
+            hint: None,
+        }),
+        None => {
+            has_errors = true;
+            checks.push(DoctorCheck {
+                name: "rustc",
+                status: "error",
+                detail: "rustc not found on PATH".to_string(),
+                hint: Some("Install Rust via https://rustup.rs".to_string()),
+            });
+        }
+    }
+
+    let git_ver = command_version("git", &["--version"]);
+    match &git_ver {
+        Some(ver) => checks.push(DoctorCheck {
+            name: "git",
+            status: "ok",
+            detail: ver.clone(),
+            hint: None,
+        }),
+        None => checks.push(DoctorCheck {
+            name: "git",
+            status: "warn",
+            detail: "git not found on PATH".to_string(),
+            hint: Some("Install git or pass --diff-file when running refute".to_string()),
+        }),
+    }
+
+    let is_git_repo = git_ver.is_some()
+        && Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+    checks.push(if is_git_repo {
+        DoctorCheck {
+            name: "git_repo",
+            status: "ok",
+            detail: "repository is a git work tree".to_string(),
+            hint: None,
+        }
+    } else {
+        DoctorCheck {
+            name: "git_repo",
+            status: "warn",
+            detail: format!("`{}` is not inside a git work tree", repo.display()),
+            hint: Some("Run inside a git repository or pass --diff-file".to_string()),
+        }
+    });
+
+    if repo.join("Cargo.toml").is_file() {
+        checks.push(DoctorCheck {
+            name: "cargo_manifest",
+            status: "ok",
+            detail: "found Cargo.toml".to_string(),
+            hint: None,
+        });
+    } else {
+        checks.push(DoctorCheck {
+            name: "cargo_manifest",
+            status: "info",
+            detail: "no Cargo.toml at repository root (standalone mode will be used)".to_string(),
+            hint: None,
+        });
+    }
+
+    match load_config(repo, None) {
+        Ok(Some((path, _))) => checks.push(DoctorCheck {
+            name: "config",
+            status: "ok",
+            detail: format!("loaded {}", path.display()),
+            hint: None,
+        }),
+        Ok(None) => checks.push(DoctorCheck {
+            name: "config",
+            status: "info",
+            detail: format!("no {DEFAULT_CONFIG_FILE} found (using built-in defaults)"),
+            hint: Some("Run `refute init` to scaffold `.refute.toml`".to_string()),
+        }),
+        Err(err) => {
+            has_errors = true;
+            checks.push(DoctorCheck {
+                name: "config",
+                status: "error",
+                detail: format!("{err:#}"),
+                hint: Some(format!(
+                    "Fix syntax or unknown keys in {DEFAULT_CONFIG_FILE}"
+                )),
+            });
+        }
+    }
+
+    if is_kani_available() {
+        checks.push(DoctorCheck {
+            name: "kani",
+            status: "ok",
+            detail: "cargo-kani is installed".to_string(),
+            hint: None,
+        });
+    } else {
+        checks.push(DoctorCheck {
+            name: "kani",
+            status: "info",
+            detail: "cargo-kani is not installed (optional --kani backend)".to_string(),
+            hint: Some(
+                "Install via `cargo install --locked kani-verifier && cargo kani setup`"
+                    .to_string(),
+            ),
+        });
+    }
+
+    let key_source = ["REFUTE_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"]
+        .into_iter()
+        .find(|var| std::env::var(var).is_ok_and(|v| !v.trim().is_empty()));
+    let has_custom_url = std::env::var("REFUTE_LLM_URL").is_ok_and(|v| !v.trim().is_empty());
+    match (key_source, has_custom_url) {
+        (Some(var), true) => checks.push(DoctorCheck {
+            name: "llm",
+            status: "ok",
+            detail: format!("configured via {var} with REFUTE_LLM_URL"),
+            hint: None,
+        }),
+        (Some(var), false) => checks.push(DoctorCheck {
+            name: "llm",
+            status: "ok",
+            detail: format!("configured via {var}"),
+            hint: None,
+        }),
+        (None, true) => checks.push(DoctorCheck {
+            name: "llm",
+            status: "warn",
+            detail: "REFUTE_LLM_URL is set without an API key env var".to_string(),
+            hint: Some("Set REFUTE_API_KEY (or pass --offline)".to_string()),
+        }),
+        (None, false) => checks.push(DoctorCheck {
+            name: "llm",
+            status: "info",
+            detail: "no LLM API key configured (deterministic offline template mode will be used)"
+                .to_string(),
+            hint: Some(
+                "Set REFUTE_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY to enable LLM synthesis"
+                    .to_string(),
+            ),
+        }),
+    }
+
+    DoctorReport {
+        repo: repo.display().to_string(),
+        has_errors,
+        checks,
+    }
+}
+
+fn run_doctor(repo: &Path, json: bool) -> Result<bool> {
+    let report = collect_doctor_report(repo);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("refute doctor ({})", report.repo);
+        for check in &report.checks {
+            let tag = match check.status {
+                "ok" => "OK",
+                "warn" => "WARN",
+                "error" => "ERROR",
+                _ => "INFO",
+            };
+            println!("  [{tag:<5}] {:<15} {}", check.name, check.detail);
+            if let Some(hint) = &check.hint {
+                println!("          hint: {hint}");
+            }
+        }
+    }
+    Ok(report.has_errors)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,5 +907,35 @@ mod tests {
         run_init(tmp2.path(), false, false, true).unwrap();
         assert!(tmp2.path().join(".github/workflows/refute.yml").exists());
         assert!(!tmp2.path().join(DEFAULT_CONFIG_FILE).exists());
+    }
+
+    #[test]
+    fn parses_doctor_subcommand_and_flags_invalid_config() {
+        let parsed =
+            Cli::try_parse_from(["refute", "doctor", "--json"]).expect("doctor should parse");
+        assert!(matches!(
+            parsed.command,
+            Some(Commands::Doctor { json: true, .. })
+        ));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let clean = collect_doctor_report(tmp.path());
+        assert!(clean.checks.iter().any(|c| c.name == "cargo"));
+        assert!(
+            clean
+                .checks
+                .iter()
+                .any(|c| c.name == "config" && c.status == "info")
+        );
+
+        fs::write(tmp.path().join(DEFAULT_CONFIG_FILE), "bogus_key = 1\n").unwrap();
+        let invalid = collect_doctor_report(tmp.path());
+        assert!(invalid.has_errors);
+        assert!(
+            invalid
+                .checks
+                .iter()
+                .any(|c| c.name == "config" && c.status == "error")
+        );
     }
 }
