@@ -1,5 +1,6 @@
 pub mod ast;
 pub mod cli;
+pub mod config;
 pub mod diff;
 pub mod generator;
 pub mod kani;
