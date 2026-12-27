@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -48,6 +48,89 @@ jobs:
       - name: Test
         run: cargo test
 
+  build:
+    name: Build ${{ matrix.asset }}
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            asset: refute-linux-x86_64.tar.gz
+            archive: tar
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            asset: refute-linux-aarch64.tar.gz
+            archive: tar
+          - os: macos-14
+            target: aarch64-apple-darwin
+            asset: refute-macos-aarch64.tar.gz
+            archive: tar
+          - os: macos-14
+            target: x86_64-apple-darwin
+            asset: refute-macos-x86_64.tar.gz
+            archive: tar
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: refute-windows-x86_64.zip
+            archive: zip
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl-tools for static Linux builds
+        if: startsWith(matrix.os, 'ubuntu')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binaries
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package tar.gz
+        if: matrix.archive == 'tar'
+        shell: bash
+        run: |
+          mkdir -p dist
+          tar -czf "dist/${{ matrix.asset }}" -C "target/${{ matrix.target }}/release" refute cargo-refute
+
+      - name: Package zip
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "target/${{ matrix.target }}/release/refute.exe","target/${{ matrix.target }}/release/cargo-refute.exe" -DestinationPath "dist/${{ matrix.asset }}" -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+
+  publish:
+    name: Create GitHub Release
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: dist
+        run: sha256sum refute-* > checksums.txt && cat checksums.txt
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -58,6 +141,8 @@ jobs:
             PRERELEASE_FLAG="--prerelease"
           fi
           gh release create "$TAG_NAME" \
+            dist/refute-* \
+            dist/checksums.txt \
             --verify-tag \
             --title "$TAG_NAME" \
             --generate-notes \

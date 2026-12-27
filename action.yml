@@ -57,6 +57,14 @@ inputs:
     description: "Fail the workflow step when any function ends in error or timed_out"
     required: false
     default: "false"
+  sarif-out:
+    description: "Optional path to write a SARIF 2.1.0 report for GitHub Code Scanning"
+    required: false
+    default: ""
+  seed:
+    description: "Optional u64 RNG seed for deterministic proptest execution"
+    required: false
+    default: ""
   post-comment:
     description: "Post or update a sticky PR comment with results on pull_request events"
     required: false
@@ -73,6 +81,9 @@ outputs:
   comment-markdown:
     description: "Path to the generated PR comment Markdown"
     value: ${{ steps.run-refute.outputs.comment-markdown }}
+  sarif-file:
+    description: "Path to the generated SARIF 2.1.0 report (empty if sarif-out was not set)"
+    value: ${{ steps.run-refute.outputs.sarif-file }}
   counterexamples-found:
     description: "Number of counterexamples found"
     value: ${{ steps.run-refute.outputs.counterexamples-found }}
@@ -85,19 +96,27 @@ runs:
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
+        ACTION_REF: ${{ github.action_ref }}
+        RUNNER_OS_NAME: ${{ runner.os }}
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
       run: |
-        if command -v sha256sum >/dev/null 2>&1; then
-          LOCK_HASH=$(sha256sum "$ACTION_PATH/Cargo.lock" | awk '{print $1}')
+        SRC_HASH=""
+        if command -v git >/dev/null 2>&1 && git -C "$ACTION_PATH" rev-parse HEAD >/dev/null 2>&1; then
+          SRC_HASH=$(git -C "$ACTION_PATH" rev-parse HEAD)
+        elif command -v sha256sum >/dev/null 2>&1; then
+          SRC_HASH=$(find "$ACTION_PATH/src" "$ACTION_PATH/Cargo.toml" "$ACTION_PATH/Cargo.lock" -type f | sort | xargs sha256sum | sha256sum | awk '{print $1}')
+        elif command -v shasum >/dev/null 2>&1; then
+          SRC_HASH=$(find "$ACTION_PATH/src" "$ACTION_PATH/Cargo.toml" "$ACTION_PATH/Cargo.lock" -type f | sort | xargs shasum -a 256 | shasum -a 256 | awk '{print $1}')
         else
-          LOCK_HASH=$(shasum -a 256 "$ACTION_PATH/Cargo.lock" | awk '{print $1}')
+          SRC_HASH="no-hash"
         fi
-        echo "hash=$LOCK_HASH" >> "$GITHUB_OUTPUT"
+        echo "hash=${RUNNER_OS_NAME}-${RUNNER_ARCH_NAME}-${ACTION_REF}-${SRC_HASH}" >> "$GITHUB_OUTPUT"
 
     - name: Cache compiled refute binary
       uses: actions/cache@v4
       with:
-        path: ${{ runner.temp }}/refute-cli-target/release/refute
-        key: ${{ runner.os }}-refute-bin-${{ steps.cli-key.outputs.hash }}
+        path: ${{ runner.temp }}/refute-cli-target/release
+        key: refute-bin-${{ steps.cli-key.outputs.hash }}
 
     - name: Cache proptest verification artifacts
       uses: actions/cache@v4
@@ -107,15 +126,95 @@ runs:
         restore-keys: |
           ${{ runner.os }}-refute-harness-
 
-    - name: Build refute CLI if not cached
+    - name: Download prebuilt refute binary (if available)
+      shell: bash
+      env:
+        ACTION_REF: ${{ github.action_ref }}
+        RUNNER_OS_NAME: ${{ runner.os }}
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+        RUNNER_TEMP_DIR: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+        BIN_DIR="$RUNNER_TEMP_DIR/refute-cli-target/release"
+        BIN="$BIN_DIR/refute"
+        if [ -x "$BIN" ] || [ -x "$BIN_DIR/refute.exe" ]; then
+          exit 0
+        fi
+
+        if [[ "$ACTION_REF" != v* ]]; then
+          exit 0
+        fi
+
+        case "$RUNNER_OS_NAME" in
+          Linux) OS_TAG="linux" ;;
+          macOS) OS_TAG="macos" ;;
+          Windows) OS_TAG="windows" ;;
+          *) exit 0 ;;
+        esac
+
+        case "$RUNNER_ARCH_NAME" in
+          X64) ARCH_TAG="x86_64" ;;
+          ARM64) ARCH_TAG="aarch64" ;;
+          *) exit 0 ;;
+        esac
+
+        if [ "$OS_TAG" = "windows" ]; then
+          ASSET="refute-${OS_TAG}-${ARCH_TAG}.zip"
+        else
+          ASSET="refute-${OS_TAG}-${ARCH_TAG}.tar.gz"
+        fi
+
+        BASE_URL="https://github.com/omrajput14/refute/releases/download/${ACTION_REF}"
+        TMP_DIR=$(mktemp -d)
+        trap 'rm -rf "$TMP_DIR"' EXIT
+
+        if curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}" \
+           && curl -fsSL "${BASE_URL}/checksums.txt" -o "${TMP_DIR}/checksums.txt"; then
+          MATCH=$(grep -E "  ${ASSET}\$" "${TMP_DIR}/checksums.txt" || grep -E " ${ASSET}\$" "${TMP_DIR}/checksums.txt" || true)
+          if [ -z "$MATCH" ]; then
+            echo "refute warning: checksum entry for ${ASSET} not found; falling back to source build."
+            exit 0
+          fi
+
+          (
+            cd "$TMP_DIR"
+            if command -v sha256sum >/dev/null 2>&1; then
+              printf '%s\n' "$MATCH" | sha256sum -c -
+            elif command -v shasum >/dev/null 2>&1; then
+              printf '%s\n' "$MATCH" | shasum -a 256 -c -
+            else
+              echo "refute warning: no sha256 tool available; falling back to source build."
+              exit 1
+            fi
+          ) || {
+            echo "refute warning: checksum verification failed for ${ASSET}; falling back to source build."
+            exit 0
+          }
+
+          mkdir -p "$BIN_DIR"
+          if [ "$OS_TAG" = "windows" ]; then
+            unzip -q -o "${TMP_DIR}/${ASSET}" -d "$BIN_DIR"
+          else
+            tar -xzf "${TMP_DIR}/${ASSET}" -C "$BIN_DIR"
+            chmod +x "$BIN"
+            if [ -f "$BIN_DIR/cargo-refute" ]; then
+              chmod +x "$BIN_DIR/cargo-refute"
+            fi
+          fi
+          echo "Installed prebuilt ${ASSET} (${ACTION_REF})."
+        else
+          echo "Prebuilt binary ${ASSET} not available for ${ACTION_REF}; falling back to cargo build."
+        fi
+
+    - name: Build refute CLI (fallback)
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
         RUNNER_TEMP_DIR: ${{ runner.temp }}
       run: |
-        BIN="$RUNNER_TEMP_DIR/refute-cli-target/release/refute"
-        if [ ! -x "$BIN" ]; then
-          cargo build --release \
+        BIN_DIR="$RUNNER_TEMP_DIR/refute-cli-target/release"
+        if [ ! -x "$BIN_DIR/refute" ] && [ ! -x "$BIN_DIR/refute.exe" ]; then
+          cargo build --release --locked \
             --manifest-path "$ACTION_PATH/Cargo.toml" \
             --target-dir "$RUNNER_TEMP_DIR/refute-cli-target" \
             --bin refute
@@ -138,10 +237,17 @@ runs:
         INPUT_LLM_MODEL: ${{ inputs.llm-model }}
         INPUT_LLM_API_KEY: ${{ inputs.llm-api-key }}
         INPUT_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
+        INPUT_SARIF_OUT: ${{ inputs.sarif-out }}
+        INPUT_SEED: ${{ inputs.seed }}
         GH_BASE_REF: ${{ github.base_ref }}
         GH_EVENT_BEFORE: ${{ github.event.before }}
       run: |
-        BIN="$RUNNER_TEMP_DIR/refute-cli-target/release/refute"
+        BIN_DIR="$RUNNER_TEMP_DIR/refute-cli-target/release"
+        if [ -x "$BIN_DIR/refute" ]; then
+          BIN="$BIN_DIR/refute"
+        else
+          BIN="$BIN_DIR/refute.exe"
+        fi
         REPORT_JSON="$RUNNER_TEMP_DIR/refute-report.json"
         COMMENT_MD="$RUNNER_TEMP_DIR/refute-comment.md"
         STDERR_LOG="$RUNNER_TEMP_DIR/refute-stderr.log"
@@ -240,6 +346,12 @@ runs:
           if [ "$INPUT_FAIL_ON_ERROR" = "true" ]; then
             ARGS+=(--fail-on-error)
           fi
+          if [ -n "$INPUT_SARIF_OUT" ]; then
+            ARGS+=(--sarif-out "$INPUT_SARIF_OUT")
+          fi
+          if [ -n "$INPUT_SEED" ]; then
+            ARGS+=(--seed "$INPUT_SEED")
+          fi
 
           set +e
           "$BIN" "${ARGS[@]}" > "$REPORT_JSON" 2> "$STDERR_LOG"
@@ -290,6 +402,7 @@ runs:
 
         echo "report-json=$REPORT_JSON" >> "$GITHUB_OUTPUT"
         echo "comment-markdown=$COMMENT_MD" >> "$GITHUB_OUTPUT"
+        echo "sarif-file=$INPUT_SARIF_OUT" >> "$GITHUB_OUTPUT"
         echo "counterexamples-found=$CE_COUNT" >> "$GITHUB_OUTPUT"
         echo "errors-found=$ERR_COUNT" >> "$GITHUB_OUTPUT"
         echo "report-parsed=$REPORT_PARSED" >> "$GITHUB_OUTPUT"
