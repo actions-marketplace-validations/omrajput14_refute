@@ -13,7 +13,17 @@
 
 ## GitHub Marketplace Action
 
-Add `omrajput14/refute@v0.1.0` (or `@main` for the latest development branch) to `.github/workflows/refute.yml` to check changed Rust functions on every pull request, cache Cargo/`proptest` build artifacts, write a job step summary, and post or update a sticky PR comment with counterexamples and copy-pasteable regression tests:
+Scaffold `.github/workflows/refute.yml` and `.refute.toml` in one command:
+
+```bash
+refute init
+# Preview without writing files, overwrite existing files, or scaffold workflow only:
+refute init --dry-run
+refute init --force
+refute init --workflow-only
+```
+
+Or add `omrajput14/refute@v0.1.0` (or `@main` for the latest development branch) manually to `.github/workflows/refute.yml`. On tagged `v*` releases, the action downloads a SHA-256-verified prebuilt binary tarball/zip when available and falls back to `cargo build --release --locked` automatically. It caches Cargo/`proptest` artifacts, emits inline GitHub workflow annotations (`::error` / `::warning`) on PR diff lines, writes a job step summary, and posts or updates a sticky PR comment with counterexamples and copy-pasteable regression tests:
 
 ```yaml
 name: refute
@@ -69,6 +79,8 @@ jobs:
 | `llm-api-key` | No | `""` | API key for LLM harness generation |
 | `fail-on-counterexample` | No | `true` | Fail the workflow step when one or more counterexamples are found |
 | `fail-on-error` | No | `false` | Fail the workflow step when any function ends in `error` or `timed_out` |
+| `sarif-out` | No | `""` | Optional path to write a SARIF 2.1.0 report for GitHub Code Scanning |
+| `seed` | No | `""` | Optional `u64` RNG seed for deterministic `proptest` execution |
 | `post-comment` | No | `true` | Post or update a sticky PR comment with results on `pull_request` events |
 | `github-token` | No | `${{ github.token }}` | GitHub token used to post PR comments |
 
@@ -78,6 +90,7 @@ jobs:
 | --- | --- |
 | `report-json` | Path to the generated JSON report |
 | `comment-markdown` | Path to the generated PR comment Markdown |
+| `sarif-file` | Path to the generated SARIF 2.1.0 report (empty if `sarif-out` was not set) |
 | `counterexamples-found` | Number of counterexamples found |
 
 ## Installation (CLI)
@@ -98,7 +111,66 @@ refute
 cargo refute
 ```
 
-> **Note:** `git diff` inspects tracked files; stage brand-new files with `git add -N <file>` if you want them included before committing.
+> **Note:** Plain `git diff` inspects tracked files; pass `--include-untracked` to scan brand-new untracked `.rs` files without staging them first.
+
+### Local pre-commit & regression workflow
+
+Check staged changes (or untracked `.rs` files) before committing:
+
+```bash
+refute --staged --offline
+refute --include-untracked --offline
+```
+
+Turn any discovered counterexamples on public functions directly into permanent `tests/refute_regressions.rs` regression tests (or pass a custom path):
+
+```bash
+refute --base origin/main --offline --save-tests
+cargo test --test refute_regressions
+```
+
+Emit GitHub Actions workflow annotations (`::error` / `::warning`) directly on PR diff lines (enabled by default in `action.yml`), export SARIF 2.1.0 for GitHub Code Scanning, or pin a deterministic RNG seed:
+
+```bash
+refute --base origin/main --offline --annotations
+refute --base origin/main --offline --sarif-out refute.sarif --seed 42
+```
+
+Use with [`pre-commit`](https://pre-commit.com/) via `.pre-commit-hooks.yaml`:
+
+```yaml
+repos:
+  - repo: https://github.com/omrajput14/refute
+    rev: v0.1.0
+    hooks:
+      - id: refute
+```
+
+### Configuration (`.refute.toml`)
+
+`refute` automatically loads `.refute.toml` from the repository root (or an explicit path via `--config <PATH>`). Precedence is **CLI flags > `.refute.toml` > built-in defaults**:
+
+```toml
+cases = 256
+timeout = 60
+build_timeout = 180
+offline = false
+kani = false
+fail_on_error = false
+annotations = false
+seed = 42
+exclude = ["src/generated/**", "**/fixtures/*.rs"]
+exclude_functions = ["*::parse_cli", "legacy_*"]
+```
+
+### Environment Diagnostics (`refute doctor`)
+
+Verify your local toolchain (`cargo`, `rustc`, `git`), repository manifest, `.refute.toml` syntax, optional `cargo-kani` availability, and LLM env var configuration (without printing secret values):
+
+```bash
+refute doctor
+refute doctor --json
+```
 
 Diff against a base branch and emit agent-consumable JSON (and optionally write PR comment Markdown at the same time):
 
@@ -140,7 +212,8 @@ refute --list-only --base origin/main --format json
 
 ### Current Scope & Limits
 
-- **Supported targets (`proptest`):** Free functions, inherent `impl` associated functions and `self`/`&self` methods (for non-generic path types implementing `Default`), and basic unconstrained or simple-bound (`Copy`, `Clone`, `PartialEq`, `Eq`, `Debug`, `Default`, `Ord`, `PartialOrd`, `Hash`) generic functions (monomorphized with `i32`).
+- **Supported targets (`proptest`):** Free functions (including functions in `src/main.rs` and `src/bin/*.rs` of dual `lib+bin` crates), inherent `impl` associated functions and `self`/`&self` methods (for non-generic path types implementing `Default` or enums with a unit variant), and basic unconstrained or simple-bound (`Copy`, `Clone`, `PartialEq`, `Eq`, `Debug`, `Default`, `Ord`, `PartialOrd`, `Hash`) generic functions (monomorphized with `i32`).
+- **Offline parameter strategies:** Primitives, `String`/`&str`, `Option`, `Vec`, slices (`&[T]`, `&[&str]`), `&Path`/`PathBuf`, `Result<T, E>`, `BTreeSet`/`HashSet`, `BTreeMap`/`HashMap`, fixed arrays `[T; 0..=16]`, shared `&T` references to supported types, and `impl Into<String>`/`AsRef<str>`/`AsRef<Path>`. Non-`std::path::Path` mismatches (such as `syn::Path`) and 0-arg CLI entrypoints reading process arguments are skipped cleanly.
 - **Opt-in Kani backend (`--kani` / `kani: "true"`):** Generates `#[kani::proof]` harnesses for eligible non-generic, non-`impl` pure functions with supported input types when `cargo-kani` is installed, and skips cleanly otherwise.
 - **Skipped constructs:** `async`, `unsafe`, `&mut self` methods, trait `impl`s, generic `impl` types, unsupported generic/const bounds, and private functions nested inside inline `mod` blocks are recorded as `skipped` in the report.
 - **Safety policy:** LLM-generated harnesses are AST-checked via `syn` to reject `unsafe`, `#[should_panic]`, `catch_unwind`, `std::{fs,net,process,env,os,ffi,thread}`, and compile-time/file macros (`include_str!`, `env!`, etc.), and compiled test binaries run with scrubbed environment variables.
