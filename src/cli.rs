@@ -1,5 +1,5 @@
 use crate::ast::extract_changed_functions;
-use crate::config::{RefuteConfig, load_config};
+use crate::config::{DEFAULT_CONFIG_FILE, RefuteConfig, load_config};
 use crate::diff::{
     collect_untracked_rust_files, merge_file_diffs, parse_unified_diff, read_git_index_file,
     run_git_diff, run_git_diff_staged,
@@ -21,7 +21,7 @@ use crate::runner::{
     run_proptest_harness, select_target_mode,
 };
 use anyhow::{Context, Result};
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -34,6 +34,25 @@ enum OutputFormat {
     Markdown,
 }
 
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Scaffold `.github/workflows/refute.yml` and `.refute.toml`
+    Init {
+        /// Path to the repository root
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Overwrite existing files
+        #[arg(long)]
+        force: bool,
+        /// Show what would be written without creating files
+        #[arg(long)]
+        dry_run: bool,
+        /// Only generate `.github/workflows/refute.yml` (skip `.refute.toml`)
+        #[arg(long)]
+        workflow_only: bool,
+    },
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "refute",
@@ -41,6 +60,9 @@ enum OutputFormat {
     about = "Find counterexamples in changed Rust functions using diff-scoped property testing"
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+
     /// Path to the Rust repository root
     #[arg(long, default_value = ".")]
     repo: PathBuf,
@@ -176,6 +198,20 @@ fn run() -> Result<bool> {
         raw_args.remove(1);
     }
     let cli = Cli::parse_from(raw_args);
+
+    if let Some(command) = cli.command {
+        return match command {
+            Commands::Init {
+                repo,
+                force,
+                dry_run,
+                workflow_only,
+            } => {
+                run_init(&repo, force, dry_run, workflow_only)?;
+                Ok(false)
+            }
+        };
+    }
 
     let repo_root = cli
         .repo
@@ -471,6 +507,93 @@ fn run() -> Result<bool> {
     Ok(should_fail)
 }
 
+fn default_workflow_yaml() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    format!(
+        "\
+name: refute
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  refute:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: omrajput14/refute@v{version}
+        with:
+          offline: \"true\" # or omit and pass llm-api-key: ${{{{ secrets.OPENAI_API_KEY }}}}
+"
+    )
+}
+
+fn default_config_toml() -> &'static str {
+    "\
+# Repository defaults for `refute` (CLI flags override these values).
+# cases = 256
+# timeout = 60
+# build_timeout = 180
+# offline = false
+# kani = false
+# fail_on_error = false
+# annotations = false
+# seed = 42
+exclude = []
+exclude_functions = []
+"
+}
+
+fn run_init(repo: &Path, force: bool, dry_run: bool, workflow_only: bool) -> Result<()> {
+    let mut targets = vec![(
+        repo.join(".github").join("workflows").join("refute.yml"),
+        default_workflow_yaml(),
+    )];
+    if !workflow_only {
+        targets.push((
+            repo.join(DEFAULT_CONFIG_FILE),
+            default_config_toml().to_string(),
+        ));
+    }
+
+    for (path, content) in targets {
+        if path.exists() && !force {
+            println!(
+                "skipped {} (already exists; pass --force to overwrite)",
+                path.display()
+            );
+            continue;
+        }
+        let (verb, past) = if path.exists() {
+            ("overwrite", "overwrote")
+        } else {
+            ("create", "created")
+        };
+        if dry_run {
+            println!("would {verb} {}", path.display());
+            continue;
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create directory `{}`", parent.display()))?;
+        }
+        fs::write(&path, content)
+            .with_context(|| format!("failed to write `{}`", path.display()))?;
+        println!("{past} {}", path.display());
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,5 +609,58 @@ mod tests {
             "/usr/local/bin/refute".to_string(),
             "refute".to_string(),
         ]));
+    }
+
+    #[test]
+    fn parses_top_level_flags_and_init_subcommand() {
+        let top = Cli::try_parse_from(["refute", "--offline", "--cases", "64", "--seed", "7"])
+            .expect("top-level flags should parse");
+        assert!(top.command.is_none());
+        assert!(top.offline);
+        assert_eq!(top.cases, Some(64));
+        assert_eq!(top.seed, Some(7));
+
+        let init = Cli::try_parse_from(["refute", "init", "--dry-run", "--workflow-only"])
+            .expect("init subcommand should parse");
+        assert!(matches!(
+            init.command,
+            Some(Commands::Init {
+                dry_run: true,
+                workflow_only: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn init_scaffolds_respects_dry_run_skip_existing_force_and_workflow_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let wf = repo.join(".github/workflows/refute.yml");
+        let cfg = repo.join(DEFAULT_CONFIG_FILE);
+
+        run_init(repo, false, true, false).unwrap();
+        assert!(!wf.exists());
+        assert!(!cfg.exists());
+
+        run_init(repo, false, false, false).unwrap();
+        assert!(wf.exists());
+        assert!(cfg.exists());
+        let wf_text = fs::read_to_string(&wf).unwrap();
+        assert!(wf_text.contains(&format!("omrajput14/refute@v{}", env!("CARGO_PKG_VERSION"))));
+        let cfg_text = fs::read_to_string(&cfg).unwrap();
+        assert!(toml::from_str::<RefuteConfig>(&cfg_text).is_ok());
+
+        fs::write(&cfg, "# custom\n").unwrap();
+        run_init(repo, false, false, false).unwrap();
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), "# custom\n");
+
+        run_init(repo, true, false, false).unwrap();
+        assert!(fs::read_to_string(&cfg).unwrap().contains("exclude = []"));
+
+        let tmp2 = tempfile::tempdir().unwrap();
+        run_init(tmp2.path(), false, false, true).unwrap();
+        assert!(tmp2.path().join(".github/workflows/refute.yml").exists());
+        assert!(!tmp2.path().join(DEFAULT_CONFIG_FILE).exists());
     }
 }
