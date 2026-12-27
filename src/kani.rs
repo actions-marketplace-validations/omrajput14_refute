@@ -3,30 +3,20 @@ use crate::model::{
     ChangedFunction, Counterexample, FnParam, FunctionResult, GeneratedHarness, GeneratorKind,
     VerificationBackend, VerificationStatus,
 };
-use crate::runner::{CrateInfo, RunConfig, select_target_mode};
+use crate::runner::{CrateInfo, RunConfig, select_cargo_target_args, select_target_mode};
+use crate::sandbox::{
+    copy_dir_filtered, escape_toml_str, resolve_and_absolutize_deps,
+    resolve_workspace_package_fields, run_with_timeout, scrub_secret_env,
+};
 use anyhow::{Context, Result};
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::thread;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use syn::{GenericArgument, PathArguments, Type};
 
 const KANI_COLLECTION_BOUND: usize = 8;
 const KANI_UNWIND_BOUND: usize = 16;
-
-const SECRET_ENV_VARS: &[&str] = &[
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "GEMINI_API_KEY",
-    "REFUTE_API_KEY",
-    "GITHUB_TOKEN",
-    "GH_TOKEN",
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "CARGO_REGISTRY_TOKEN",
-];
 
 #[derive(Debug, Clone)]
 pub enum KaniPlan {
@@ -183,7 +173,7 @@ pub fn run_kani_harness(
     let case_dir = scratch_root.join(&harness.test_name);
     fs::create_dir_all(&case_dir)?;
 
-    let manifest_path = prepare_kani_package(
+    let (manifest_path, target_args) = prepare_kani_package(
         func,
         harness,
         crate_info,
@@ -206,13 +196,20 @@ pub fn run_kani_harness(
         .arg(&harness.test_name)
         .arg("--target-dir")
         .arg(&target_dir);
+    for arg in &target_args {
+        cmd.arg(arg);
+    }
     scrub_secret_env(&mut cmd);
 
+    let total_timeout_secs = config
+        .build_timeout_secs
+        .saturating_add(config.timeout_secs)
+        .max(1);
     let out = run_with_timeout(
         cmd,
         &case_dir.join("kani.stdout.log"),
         &case_dir.join("kani.stderr.log"),
-        Duration::from_secs(config.timeout_secs.max(1)),
+        Duration::from_secs(total_timeout_secs),
     )
     .context("failed to execute `cargo kani`")?;
 
@@ -225,8 +222,7 @@ pub fn run_kani_harness(
             counterexample: None,
             duration_ms: start.elapsed().as_millis() as u64,
             message: Some(format!(
-                "Kani verification exceeded {}s timeout",
-                config.timeout_secs
+                "Kani verification exceeded {total_timeout_secs}s timeout"
             )),
         });
     }
@@ -515,7 +511,7 @@ fn prepare_kani_package(
     target_mode: HarnessTargetMode,
     repo_root: &Path,
     case_dir: &Path,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Vec<String>)> {
     match target_mode {
         HarnessTargetMode::ExternalCrate | HarnessTargetMode::StandaloneInline => {
             let src_dir = case_dir.join("src");
@@ -544,7 +540,7 @@ fn prepare_kani_package(
             let manifest_path = case_dir.join("Cargo.toml");
             fs::write(&manifest_path, manifest)?;
             fs::write(src_dir.join("lib.rs"), &harness.code)?;
-            Ok(manifest_path)
+            Ok((manifest_path, Vec::new()))
         }
         HarnessTargetMode::InCrateModule => {
             let info = crate_info.context("InCrateModule mode requires CrateInfo")?;
@@ -581,217 +577,9 @@ fn prepare_kani_package(
                 harness.code
             );
             fs::write(&copied_source_file, injected)?;
-            Ok(manifest_path)
+            let target_args = select_cargo_target_args(info, &abs_target, rel_inside_crate);
+            Ok((manifest_path, target_args))
         }
-    }
-}
-
-fn is_workspace_inherited(val: &toml::Value) -> bool {
-    val.as_table()
-        .and_then(|t| t.get("workspace"))
-        .and_then(|w| w.as_bool())
-        == Some(true)
-}
-
-fn resolve_workspace_package_fields(
-    manifest: &mut toml::map::Map<String, toml::Value>,
-    info: &CrateInfo,
-) {
-    let Some(toml::Value::Table(pkg)) = manifest.get_mut("package") else {
-        return;
-    };
-    if pkg.get("version").is_some_and(is_workspace_inherited) {
-        pkg.insert(
-            "version".to_string(),
-            toml::Value::String(info.version.clone()),
-        );
-    }
-    if pkg.get("edition").is_some_and(is_workspace_inherited) {
-        pkg.insert(
-            "edition".to_string(),
-            toml::Value::String(info.edition.clone()),
-        );
-    }
-    let drop_keys: Vec<String> = pkg
-        .iter()
-        .filter(|(_, v)| is_workspace_inherited(v))
-        .map(|(k, _)| k.clone())
-        .collect();
-    for key in drop_keys {
-        pkg.remove(&key);
-    }
-}
-
-fn resolve_and_absolutize_deps(
-    manifest: &mut toml::map::Map<String, toml::Value>,
-    info: &CrateInfo,
-) {
-    let sections = [
-        ("dependencies", None),
-        ("dev-dependencies", Some("dev")),
-        ("build-dependencies", Some("build")),
-    ];
-    for (section, expected_kind) in sections {
-        let Some(toml::Value::Table(deps)) = manifest.get_mut(section) else {
-            continue;
-        };
-        for (dep_key, val) in deps.iter_mut() {
-            if is_workspace_inherited(val)
-                && let Some(resolved) = info.dependencies.iter().find(|d| {
-                    let key_match = d.rename.as_deref().unwrap_or(&d.name) == dep_key;
-                    let kind_match = d.kind.as_deref() == expected_kind;
-                    key_match && kind_match
-                })
-            {
-                let mut tbl = toml::map::Map::new();
-                tbl.insert(
-                    "version".to_string(),
-                    toml::Value::String(resolved.req.clone()),
-                );
-                if resolved.rename.is_some() {
-                    tbl.insert(
-                        "package".to_string(),
-                        toml::Value::String(resolved.name.clone()),
-                    );
-                }
-                if let Some(path) = &resolved.path {
-                    tbl.insert(
-                        "path".to_string(),
-                        toml::Value::String(path.to_string_lossy().into_owned()),
-                    );
-                }
-                if !resolved.uses_default_features {
-                    tbl.insert("default-features".to_string(), toml::Value::Boolean(false));
-                }
-                if !resolved.features.is_empty() {
-                    tbl.insert(
-                        "features".to_string(),
-                        toml::Value::Array(
-                            resolved
-                                .features
-                                .iter()
-                                .map(|f| toml::Value::String(f.clone()))
-                                .collect(),
-                        ),
-                    );
-                }
-                if resolved.optional {
-                    tbl.insert("optional".to_string(), toml::Value::Boolean(true));
-                }
-                *val = toml::Value::Table(tbl);
-                continue;
-            }
-            if let toml::Value::Table(dep_tbl) = val
-                && let Some(toml::Value::String(rel)) = dep_tbl.get_mut("path")
-            {
-                let p = Path::new(rel.as_str());
-                if p.is_relative() {
-                    *rel = info.manifest_dir.join(p).to_string_lossy().into_owned();
-                }
-            }
-        }
-    }
-}
-
-fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name == "target" || name == ".git" {
-            continue;
-        }
-        let src_path = entry.path();
-        let dst_path = dst.join(&name);
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            copy_dir_filtered(&src_path, &dst_path)?;
-        } else if file_type.is_file() {
-            fs::copy(&src_path, &dst_path)?;
-        } else if file_type.is_symlink()
-            && let Ok(meta) = fs::metadata(&src_path)
-        {
-            if meta.is_dir() {
-                copy_dir_filtered(&src_path, &dst_path)?;
-            } else if meta.is_file() {
-                fs::copy(&src_path, &dst_path)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn escape_toml_str(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-struct ProcessOutput {
-    #[allow(dead_code)]
-    status: Option<ExitStatus>,
-    timed_out: bool,
-    stdout: String,
-    stderr: String,
-}
-
-fn run_with_timeout(
-    mut cmd: Command,
-    stdout_path: &Path,
-    stderr_path: &Path,
-    timeout: Duration,
-) -> Result<ProcessOutput> {
-    let stdout_file = File::create(stdout_path)?;
-    let stderr_file = File::create(stderr_path)?;
-    cmd.stdout(Stdio::from(stdout_file))
-        .stderr(Stdio::from(stderr_file));
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-
-    let mut child = cmd.spawn().context("failed to spawn child process")?;
-    let start = Instant::now();
-
-    let (status, timed_out) = loop {
-        if let Some(status) = child.try_wait().context("failed to poll child process")? {
-            break (Some(status), false);
-        }
-        if start.elapsed() >= timeout {
-            kill_process_tree(&mut child);
-            break (None, true);
-        }
-        thread::sleep(Duration::from_millis(25));
-    };
-
-    let stdout = fs::read_to_string(stdout_path).unwrap_or_default();
-    let stderr = fs::read_to_string(stderr_path).unwrap_or_default();
-
-    Ok(ProcessOutput {
-        status,
-        timed_out,
-        stdout,
-        stderr,
-    })
-}
-
-fn kill_process_tree(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let pgid = format!("-{}", child.id());
-        let _ = Command::new("kill")
-            .args(["-KILL", &pgid])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-fn scrub_secret_env(cmd: &mut Command) {
-    for var in SECRET_ENV_VARS {
-        cmd.env_remove(var);
     }
 }
 
